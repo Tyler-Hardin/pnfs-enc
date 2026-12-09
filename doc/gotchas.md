@@ -676,3 +676,44 @@ position in this list, and `nix/tests/` refers to them by number.
     own port. A LAYOUTGET that arrived over a TLS session is now declined the
     same way, so the mount's I/O stays on the TLS connection. Not covered by a
     suite: the bed has no TLS (needs `tlshd` and certificates).
+
+46. **An encoded write did not reserve quota, and refused an overwrite for want of
+    space it did not need.** Both are things `bch2_direct_write()` does and the
+    encoded write did not. They were found by review of the update (the write
+    unit had no quota reservation and returned ENOSPC for a pure overwrite) and
+    confirmed by running a test against the module without the fix.
+
+    *Quota.* The write accounted the sectors it added with
+    `bch2_i_sectors_acct(..., NULL, ...)`. With no reservation that call still
+    checks the limit, and past a hard limit `bch2_quota_acct()` refuses it
+    *without charging* - and its caller drops the return. So a write past a hard
+    quota succeeded, the file grew, and the owner's count did not: the file held
+    6 MiB and the owner was charged 4 MiB of a 4 MiB limit. Freeing those sectors
+    later is a count going negative, which `bch2_quota_check_limit()` BUG()s on;
+    removing the file did exactly that, `kernel BUG at
+    fs/bcachefs/fs/quota.c:238`, an oops on the server. Now the key's logical
+    size is reserved up front, charged out of the reservation, and the rest put,
+    as the direct write path does; a refusal still lets through a write over a
+    range that is already allocated, since that adds no usage to refuse.
+
+    *ENOSPC.* The up-front disk reservation was refused on a full filesystem even
+    for a write over data the file already holds - and the application saw
+    `No space left on device`. `bch2_extent_update()` already treats a write that
+    does not increase usage as unable to fail for want of a reservation; only the
+    up-front one refused it. `bch2_dio_write_check_allocated()` makes the
+    exception for direct writes and `bch2_check_range_allocated()` (now not
+    static) is the same check for this one, restricted to ENOSPC so that any other
+    failure of the reservation still fails the write.
+
+    Two things about testing it that are not obvious. A quota's hard limit does
+    not bind a writer with `CAP_SYS_RESOURCE` (`ignore_hardlimit()`), and root has
+    it: the first version of the test wrote as root and *passed on the unfixed
+    module*, because nothing it did was ever refused. The writer has to be the
+    quota's own user (`setpriv`, uid 4242 here), and the data service
+    authenticates as the caller so that is the identity it sees. And the quota
+    arithmetic is only visible if the test asks for it: `charged == what the file
+    holds` is the assertion that catches a write that grew the file uncounted, and
+    `charged == 0` after the file is removed is the one that catches the oops.
+    `nix build .#checks.x86_64-linux.encoded-limits` runs it (a boot, not a
+    build: it shares the bcachefs suite's kernel and module through
+    `nix/tests/kernel-bed.nix`).

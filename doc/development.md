@@ -12,7 +12,7 @@ nix/bcachefs-module.nix  the out-of-tree backend module
 nix/modules/             server.nix, client.nix, backend.nix (the NixOS modules)
 nix/checks/              the module compile checks (C-only and Rust)
 nix/patches/             the generated patches this repository builds from
-nix/tests/               the two NixOS suites, the emulation bed, the profiles
+nix/tests/               the two NixOS suites, the quota/ENOSPC check, the emulation bed, the profiles
 nix/tests/data/          the LFS benchmark corpus
 dev/                     the edit/boot loop and the patch generators
 linux/                   the kernel checkout, branch `pnfs` (own repo, ignored)
@@ -80,6 +80,7 @@ dev/run-nixos-test.sh                                   # btrfs, the control
 TEST=bcachefs.nix dev/run-nixos-test.sh                 # bcachefs
 nix build .#checks.x86_64-linux.emulation -L            # the emulated link/disk, no kernel build
 nix build .#checks.x86_64-linux.bcachefs-module-c -L    # the module, C-only (fast)
+nix build .#checks.x86_64-linux.encoded-limits -L         # quota and ENOSPC at the edges of an encoded write (a boot, not a build)
 PROFILE=gce-local-nvme TEST=bcachefs.nix dev/run-nixos-test.sh
 ```
 

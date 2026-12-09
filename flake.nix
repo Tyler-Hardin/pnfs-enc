@@ -113,6 +113,11 @@
           # for what the bed can and cannot model.
           promote-bench =
             import ./nix/tests/promote-bench.nix { inherit pkgs src; lib = pkgs.lib; };
+          # What an encoded write does at the owner's quota and at a full
+          # filesystem: refused past a hard limit, charged what the file holds,
+          # and let through over data it already has. Two small filesystems and
+          # the bcachefs suite's own kernel, so a boot and not a build.
+          encoded-limits = import ./nix/tests/encoded-limits.nix { inherit pkgs src; lib = pkgs.lib; };
           bcachefs-module-c = import ./nix/checks/bcachefs-module-c.nix { inherit pkgs src; };
           bcachefs-module-rust = import ./nix/checks/bcachefs-module-rust.nix { inherit pkgs src; };
         });

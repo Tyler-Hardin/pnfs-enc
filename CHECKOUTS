@@ -2,4 +2,4 @@
 # .githooks/pre-commit on every commit (see README.md).  A revision
 # marked +dirty had uncommitted changes when this commit was made.
 linux           63132b44f05921c7d780bccbcb0a881c7f28010a  pnfs     nfsd: decline the encoded layout for a mount that asked for TLS
-bcachefs-tools  225405f9bccc253adc07f3061f14d5daa3b6abfa  master   errcode: restore the blank line the rebase dropped
+bcachefs-tools  3505ddeb81f6a925ab70aecde412b8a71473e023  master   encoded write: reserve quota, and let an overwrite of allocated data past a full filesystem

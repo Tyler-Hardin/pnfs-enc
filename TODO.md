@@ -95,7 +95,7 @@ actually gets.
 
 ### Left by the move to 6.18.66 / bcachefs-tools v1.39.7
 
-The update itself is done (doc/gotchas.md 41-45 are what it turned up); what it
+The update itself is done (doc/gotchas.md 41-46 are what it turned up); what it
 could not close:
 
 - **An extent move over an encoded key is read, not run.** gotcha 43: a mover
@@ -110,10 +110,6 @@ could not close:
   are not only the fork's - an upstream-written extent that an encoded write
   overwrites part of is split into sector-granular pieces too.
 - **The TLS guard has no test** (gotcha 45): the bed has no `tlshd`.
-- **The data service's quota and ENOSPC behaviour.** An encoded write unit takes
-  no quota reservation (the direct write path does), and it fails with ENOSPC
-  when the range is already allocated and the write only overwrites it (the
-  direct path checks for that). Both predate the update.
 - **The sibling branches are parked on the old bases**: `pool-hot-path` and
   `promote-on-write` in both checkouts, `nix-emulation-bed` in bcachefs-tools,
   and the worktrees under `.worktrees/`. They need the same rebase before they

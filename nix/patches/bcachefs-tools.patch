@@ -606,10 +606,10 @@ index 80563a04e..d73cfa473 100644
  
 diff --git a/fs/encoded_extent.c b/fs/encoded_extent.c
 new file mode 100644
-index 000000000..a0d876c22
+index 000000000..fd1ca278f
 --- /dev/null
 +++ b/fs/encoded_extent.c
-@@ -0,0 +1,1292 @@
+@@ -0,0 +1,1359 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Encoded-extent serving for bcachefs.
@@ -683,6 +683,7 @@ index 000000000..a0d876c22
 +#include "fs/inode.h"
 +#include "snapshots/subvolume.h"
 +#include "util/util.h"
++#include "vfs/direct.h"
 +#include "vfs/fs.h"
 +#include "vfs/io.h"
 +#include "vfs/pagecache.h"
@@ -1201,6 +1202,23 @@ index 000000000..a0d876c22
 +}
 +
 +/*
++ * Is the range this write replaces all allocated already, at the replica count
++ * it would be written at? Then it adds nothing to the file's usage, and neither
++ * the filesystem's free space nor the owner's quota has anything to refuse.
++ * The write's own data is compressed, so overwriting compressed extents is no
++ * growth.
++ */
++static bool bch2_encoded_range_allocated(struct bch_fs *c,
++					 struct bch_inode_info *inode,
++					 const struct bch_write_op *op,
++					 unsigned nr_replicas)
++{
++	return bch2_check_range_allocated(c, inode_inum(inode),
++					  op->pos.offset, op->crc.live_size,
++					  nr_replicas, true);
++}
++
++/*
 + * Store @len bytes of @data as the encoded unit covering @offset, with the
 + * inode's own allocation options. The checksum is computed here, over the bytes
 + * actually received, which is what lets a peer skip checksum code entirely and
@@ -1216,6 +1234,7 @@ index 000000000..a0d876c22
 +	struct bch_inode_unpacked inode_u;
 +	struct bch_inode_opts io_opts;
 +	struct bch_extent_crc_unpacked crc = {};
++	struct quota_res quota_res = {};
 +	struct bch_encoded_write *w;
 +	struct bch_write_op *op;
 +	struct bio *bio;
@@ -1422,17 +1441,46 @@ index 000000000..a0d876c22
 +					 req_offset + req_len);
 +	op->end_io		= bch2_encoded_write_end_io;
 +
++	/*
++	 * Quota is the inode owner's, whoever writes, and it is reserved for the
++	 * key's logical size - what i_sectors counts, so the most this write can
++	 * add - and charged out of the reservation afterwards, as the direct write
++	 * path does. Not charged afterwards without one: an accounting call with no
++	 * reservation still checks the limit, and past a hard limit it is refused
++	 * *without charging* and with nobody told (the return is dropped), so the
++	 * file would grow and the owner's count would not, and freeing those
++	 * sectors later is a count going negative, which the quota code BUG()s on.
++	 */
++	ret = bch2_quota_reservation_add(c, inode, &quota_res, crc.live_size, true);
++	if (ret && !(bch2_err_matches(ret, EDQUOT) &&
++		     bch2_encoded_range_allocated(c, inode, op, io_opts.data_replicas)))
++		goto err;
++	/* else: an overwrite of what is already allocated adds no usage to refuse */
++
 +	ret = bch2_disk_reservation_add(c, &op->res, padded_len >> 9,
 +					io_opts.data_replicas, 0);
-+	if (ret)
++	if (!ret) {
++		/*
++		 * bch2_disk_reservation_add() may grant fewer replicas than were
++		 * asked for when write_degraded allows it; what was reserved is
++		 * what may be written, so the op writes at the count the
++		 * reservation holds, as the direct and buffered write paths do.
++		 */
++		op->nr_replicas		= op->res.nr_replicas;
++	} else if (bch2_err_matches(ret, ENOSPC) &&
++		   bch2_encoded_range_allocated(c, inode, op, io_opts.data_replicas)) {
++		/*
++		 * A full filesystem still takes a write over data it already
++		 * holds: the extent update treats a write that does not increase
++		 * usage as unable to fail for want of a reservation, and only
++		 * the up-front one above refuses it. The direct write path makes
++		 * the same exception (bch2_dio_write_check_allocated()). The op
++		 * keeps the count it was set up with.
++		 */
++		ret = 0;
++	} else {
 +		goto err;
-+	/*
-+	 * bch2_disk_reservation_add() may grant fewer replicas than were asked
-+	 * for when write_degraded allows it; what was reserved is what may be
-+	 * written, so the op writes at the count the reservation holds, as the
-+	 * direct and buffered write paths do.
-+	 */
-+	op->nr_replicas		= op->res.nr_replicas;
++	}
 +
 +	closure_call(&op->cl, bch2_write, NULL, NULL);
 +	wait_for_completion(&w->done);
@@ -1452,7 +1500,25 @@ index 000000000..a0d876c22
 +	 * bcachefs logs it and counts an fsck error. What a user sees in the
 +	 * meantime is `stat` reporting no blocks for a file that has them.
 +	 */
-+	bch2_i_sectors_acct(c, inode, NULL, op->i_sectors_delta);
++	{
++		struct quota_res *qr = &quota_res;
++
++		/*
++		 * Charged out of the reservation. A write over data that was all
++		 * allocated is expected to add nothing, but if it did - the range
++		 * changed between the check and the write - the owner is owed the
++		 * sectors either way, so top the reservation up without the limit
++		 * check rather than leave them uncounted.
++		 */
++		if (op->i_sectors_delta > (s64) quota_res.sectors &&
++		    bch2_quota_reservation_add(c, inode, &quota_res,
++					       op->i_sectors_delta - quota_res.sectors,
++					       false))
++			qr = NULL;
++
++		bch2_i_sectors_acct(c, inode, qr, op->i_sectors_delta);
++		bch2_quota_reservation_put(c, inode, &quota_res);
++	}
 +
 +	/*
 +	 * Anything that means "this payload cannot be stored as it stands" is a
@@ -1471,6 +1537,7 @@ index 000000000..a0d876c22
 +	if (!ret)
 +		ret = bch2_encoded_write_times_update(c, inode, req_offset, req_len);
 +err:
++	bch2_quota_reservation_put(c, inode, &quota_res);
 +	bch2_disk_reservation_put(c, &op->res);
 +	bch2_bio_free_pages_pool(c, bio);
 +	kfree(w->bvecs);
@@ -1997,6 +2064,44 @@ index 1c6df67d6..e54067682 100644
  	/*
  	 * Things get really hairy with errors during writeback:
  	 */
+diff --git a/fs/vfs/direct.c b/fs/vfs/direct.c
+index ea0aabc51..f96934da3 100644
+--- a/fs/vfs/direct.c
++++ b/fs/vfs/direct.c
+@@ -245,9 +245,17 @@ ssize_t bch2_read_iter(struct kiocb *iocb, struct iov_iter *iter)
+ 
+ /* O_DIRECT writes */
+ 
+-static bool bch2_check_range_allocated(struct bch_fs *c, subvol_inum inum,
+-				       u64 offset, u64 size,
+-				       unsigned nr_replicas, bool compressed)
++/*
++ * Is every sector of [@offset, @offset + @size) already allocated, at
++ * @nr_replicas or more?  A write that overwrites such a range adds nothing to
++ * what the filesystem is holding for the file, so it needs no space and no
++ * quota that it does not already have - which is what lets it succeed on a full
++ * filesystem or at a quota limit.  @compressed: the overwriting data is
++ * compressed, so overwriting compressed extents is no growth.
++ */
++bool bch2_check_range_allocated(struct bch_fs *c, subvol_inum inum,
++				u64 offset, u64 size,
++				unsigned nr_replicas, bool compressed)
+ {
+ 	CLASS(btree_trans, trans)(c);
+ 	struct bkey_s_c k;
+diff --git a/fs/vfs/direct.h b/fs/vfs/direct.h
+index d2924f792..f6ace5430 100644
+--- a/fs/vfs/direct.h
++++ b/fs/vfs/direct.h
+@@ -45,6 +45,8 @@ struct dio_write {
+ int bch2_direct_IO_read(struct kiocb *, struct iov_iter *, enum bch_read_flags,
+ 			struct bch_read_err_report *);
+ ssize_t bch2_direct_write(struct kiocb *, struct iov_iter *);
++bool bch2_check_range_allocated(struct bch_fs *, subvol_inum, u64, u64,
++				unsigned, bool);
+ ssize_t bch2_read_iter(struct kiocb *, struct iov_iter *);
+ #endif
+ 
 diff --git a/fs/vfs/fs.c b/fs/vfs/fs.c
 index da7e4028b..360a124b3 100644
 --- a/fs/vfs/fs.c
