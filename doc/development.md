@@ -119,9 +119,14 @@ actually has:
   test formats the `dm-delay` device (`/dev/mapper/<name>`), never the virtio
   disk underneath.
 
-The bed's own floor is about 2.9 Gbit/s on the link and 14 GB/s on the disk;
-delay is accurate to a few percent, loss is noisy, and one thing at a time is
-what the numbers are for. `nix build .#checks.x86_64-linux.emulation` checks the
+The bed's own floor is on the order of 2 Gbit/s on the link and 14 GB/s on the
+disk. The link figure is a property of the host, the guest kernel and QEMU, and
+it moves: 2.3-2.4 Gbit/s on nixos-26.05 / 6.18.50 and 1.96-2.03 on nixos-26.11 /
+6.18.66, on the same idle machine (an earlier note here said 2.9). A profile has
+to stay well under it to mean anything, which is why the emulation check caps
+its link at 1 Gbit/s rather than at the 2 Gbit/s a deployment has. Delay is
+accurate to a few percent, loss is noisy, and one thing at a time is what the
+numbers are for. `nix build .#checks.x86_64-linux.emulation` checks the
 machinery without building a kernel.
 
 `nix/tests/profiles.nix` is the table of machines:
@@ -162,7 +167,7 @@ of them. `/dev/disk/by-id/virtio-corpus-test1` is how a test reads one.
   rpcbind). Use `dsprobe`.
 - The runner takes nixpkgs from the *flake lock* (`nixos-26.11`, kernel
   6.18.66), not the flake registry, whose nixpkgs is whatever the machine was
-  built with (26.05, kernel 6.18.50, at the time of writing). The registry's
+  built with (26.05, kernel 6.18.64 when this was checked). The registry's
   kernel is not the one the flake's `kernel.nix` packages, so a test built from
   it would compile the patch against the wrong tree and test the wrong kernel.
   7.2.x nfsd needs `nfsdcld` in this environment or the first `EXCHANGE_ID`

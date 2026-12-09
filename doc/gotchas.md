@@ -577,48 +577,102 @@ position in this list, and `nix/tests/` refers to them by number.
     update suddenly duplicates - is worth checking for whenever the kernel
     base moves within a series, not only across a major version.
 
-42. **A stable kernel update can expose an unaligned writeback bio at EOF -
-    and this one is still open.** `bch2_write()` requires `bio_sectors()` to
-    be a multiple of the filesystem block size. `__bch2_writepage()` builds
-    its bios from maximal runs of sectors whose state is *at least*
-    `SECTOR_dirty` (dirty, dirty-reserved, allocated), and at the end of a
-    file such a run can stop short of a block boundary: the extent in the
-    btree ends where `i_size` does, which is sector granularity, so the last
-    sector with data in it can be the last sector of a block nothing else
-    marks. Moving the kernel base to 6.18.66 (nixpkgs 26.11) made writeback
-    coalesce a folio that way, and the bcachefs suite's first fsx seed then
-    failed deterministically:
+42. **An encoded write's key is not whole blocks, and writeback assumed every
+    key is.** `bch2_write()` takes whole blocks only, and `__bch2_writepage()`
+    builds its bios from maximal runs of sectors whose state is at least
+    `SECTOR_dirty` - dirty, dirty-reserved and allocated - with no regard for
+    block boundaries. Upstream gets away with that: an extent's keys are whole
+    blocks, so the states `bch2_folio_set()` reads out of the btree change only
+    on a block boundary, and `bch2_set_folio_dirty()` rounds what it dirties to
+    blocks. This fork's encoded writes end a key where the request's data ends,
+    *to the sector* (`bch2_encoded_write_unit()`; it cannot be a block - the
+    rest of the block is bytes the peer did not send and cannot be trusted to
+    have right, gotcha 33), so a block can be allocated for its first sectors
+    and unallocated for the rest. At the end of a file a key ending in i_size's
+    block always is. A run that takes in the allocated part of such a block
+    ends mid-block, and the kernel refuses the bio:
 
     `bch2_write() misaligned write: bi_size 43520 block_size 4096`
 
-    a 53-sector run - two dirty blocks (16 sectors), then 37 allocated
-    sectors ending exactly at `i_size`, with the rest of that last block
-    unallocated because it is past EOF. The same test passes on 6.18.50: the
-    difference is writeback timing, not a code path, so this is a latent
-    bug that the update made reachable. Two attempted fixes, both wrong, are
-    worth recording because each is the obvious one:
+    That was a 53-sector run - two dirty blocks, then 37 allocated sectors
+    ending exactly at `i_size`, the rest of the block unallocated - and it was
+    the first fsx seed of the bcachefs suite, deterministically, on Linux
+    6.18.66 / bcachefs-tools v1.39.7. The same suite passed on 6.18.50 /
+    v1.39.6 with the same fork code, and *why* the older base never produced
+    such a run was not established (the fork's key geometry is the same on
+    both; the state dump above is what the fix is built from). It is a latent
+    bug in the fork's design either way, and the fix does not depend on the
+    answer.
 
-    - *Write only the blocks that contain dirty sectors, and leave a block
-      that is only allocated alone.* Allocated does not mean "already on
-      disk": a block that was written before is `SECTOR_allocated`, and a
-      later buffered write over it leaves the state allocated
-      (`folio_sector_dirty()` only moves `unallocated` to `dirty` and
-      `reserved` to `dirty_reserved`), so the run including it is the only
-      record that the page cache holds newer bytes. Trimming it makes the
-      `dirty server cache` test fail: after a buffered overwrite of a fully
-      allocated file the data service serves the pre-write extent, because
-      the writeback never wrote the block.
-    - *Round the run out to whole blocks and write the zeroed tail past
-      `i_size`.* Correct in content - `__bch2_writepage()` has zeroed that
-      part of the folio - but the padded sectors are not dirty and carry no
-      `replicas_reserved`, so the write is under-reserved by up to
-      `block_size` per file end. With the suite's 64-writer load arm that
-      turns into `fsync: No space left on device` on a nearly full
-      filesystem. Any fix here has to reserve and account for the padded
-      sectors (or make the tail sectors dirty and reserved before the
-      writeback reservation is taken), not just pad the bio.
+    Three fixes were tried before the right one, and each is the obvious one:
 
-    So the kernel move is *not* clean against the bcachefs suite until this
-    is fixed, and the fix belongs in the writeback run builder with proper
-    reservation accounting. The btrfs backend is unaffected (that suite
-    passes).
+    - *Drop the blocks that are only allocated.* Allocated does not mean
+      "already on disk": an overwrite of allocated data leaves the sector
+      allocated (`folio_sector_dirty()` moves only unallocated -> dirty and
+      reserved -> dirty_reserved), and the folio's dirty bit is all that says
+      the page cache is newer. Dropping them made the `dirty server cache` test
+      fail - the data service served the pre-write extent.
+    - *Pad the run out to the block.* The padded sectors are not dirty, so
+      their reservation is added to the op and left on the folio: counted
+      twice. The suite's 64-writer arm turned that into `fsync: No space left
+      on device`.
+    - *Skip a block that is mixed and that no writer touched* (true: a touched
+      block is dirty throughout). This one is dead code. `__bch2_writepage()`
+      calls `bch2_get_folio_disk_reservation()` before it snapshots the
+      states, and that tops up `replicas_reserved` on every sector that lacks
+      replicas whatever its state, hole sectors and compressed sectors
+      (`nr_replicas` 0) included - so a predicate that spares a block with no
+      reservation on it spares almost nothing, and the run that was meant to be
+      trimmed gets padded and written anyway, with the reservation counted
+      twice. It was caught by reviewing the commit against that function; its
+      suite run was stopped before it finished, so what a green run would have
+      shown is not known - but a green run would have proved only that the
+      bio was aligned, not that the fix did what its message said.
+
+    The fix is to make the block whole before anything is reserved or snapshotted:
+    `bch2_folio_dirty_partial_blocks()` marks the clean sectors of every partly
+    written block dirty the way the dirtying path does, with the same `i_sectors`
+    accounting, so `bch2_get_folio_disk_reservation()` reserves for them with the
+    rest of the folio and the run builder sees whole blocks - unchanged upstream
+    code. Their bytes are the file's zeros (a hole, or the folio past `i_size`,
+    which writeback has already zeroed). Rewriting the block is also what
+    `__bch2_truncate_folio()` relies on: it zeroes the tail of a partial block
+    and depends on the allocated sectors being written to get that to disk.
+
+43. **A mover that reaches an encoded key panics in the decode path.** The
+    other consumer of "keys are whole blocks" is the move path (copygc,
+    rebalance, evacuate, scrub: everything that writes with
+    `BCH_WRITE_data_encoded` and not `BCH_WRITE_encoded_only`).
+    `bch2_write_prep_encoded_data()` copies an encoded extent as it stands only
+    when the key is its whole frame (gotcha 38 scoped the looser test to
+    `encoded_only` on purpose, so trimmed keys are still recompacted), and
+    otherwise decompresses it, which hands `bch2_write_extent()` a bio of
+    `live_size` sectors - and that function `BUG()`s on a bio that is not whole
+    blocks. A fork key's `live_size` is whatever the request's sectors were, so
+    every file written through the data service whose size is not a multiple of
+    the block size has one at its tail, and the first time a mover touches it
+    the kernel oopses. The suites never move an extent, so it was never seen.
+    A key whose live range is not whole blocks is now copied as it stands (what
+    the serving path does for it) or refused with an error, never decoded. This
+    is read, not exercised: a test needs an extent move (copygc or a rebalance
+    with the options unchanged) over a file with a sector-granular tail.
+
+44. **A clean auto-merge is not a correct merge when the fork's hunk is an early
+    return.** v1.39.7 added `rbio->bio.bi_end_io = rbio->end_io` to
+    `bch2_rbio_retry()`, a few lines *below* the fork's bail-out for encoded
+    reads, because the EC-reconstruct punt reaches that function without having
+    gone through `bch2_read_endio()`. The fork's hunk applied without a
+    conflict and returns before that line, so on such a punt the completion ran
+    a second endio pass over a buffer that was never filled. The check of the
+    rebase that compared added and removed lines per file could not see it: the
+    lines were identical; what changed was what stood between them and the
+    code that needed them.
+
+45. **An `xprtsec=tls` mount was offered the plaintext data service.** The
+    layout declines whatever the data service cannot authenticate (anything
+    but AUTH_UNIX, so `sec=krb5` behaves as ordinary NFS), but nothing
+    declined a mount that asked for transport security: its metadata went over
+    TLS and its file data over a plaintext side channel to the data service's
+    own port. A LAYOUTGET that arrived over a TLS session is now declined the
+    same way, so the mount's I/O stays on the TLS connection. Not covered by a
+    suite: the bed has no TLS (needs `tlshd` and certificates).

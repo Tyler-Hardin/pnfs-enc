@@ -2849,6 +2849,35 @@ pkgs.testers.nixosTest {
         assert counter("ds_read_err") == ds_r0, \
             "the client's reads failed while the side files were written"
         client.succeed("rm -f /mnt/press.1 /mnt/press.2 /mnt/press.3 /mnt/press.4")
+
+    # The filesystem's own books. Nothing above reads them: a data assertion
+    # sees bytes, and an i_sectors count that drifted, a reservation that
+    # leaked, or an extent left past EOF all leave the bytes right. fsck is the
+    # thing that checks them - and the writeback and encoded-write paths this
+    # suite exercises are exactly where they are kept - but it wants the
+    # filesystems offline, so it goes last. -n: look, do not repair, so a
+    # finding is a failure and not something quietly fixed.
+    #
+    # A clean shutdown and a boot, not a `systemctl stop nfs-server` and a
+    # umount: stopping nfsd under a live nfsdcld leaves that daemon spinning on a
+    # closed pipe, which floods the console faster than the test driver can read
+    # it and takes the driver's shell down with it. The loopback NFS mounts go
+    # first so the shutdown does not wait on a server that is going away.
+    client.execute("umount -l /mnt")
+    server.execute("awk '$3 ~ /^nfs/ && substr($2,1,5) == \"/mnt/\" {print $2}' "
+                   "/proc/mounts | xargs -r -n1 umount -l")
+    server.shutdown()
+    server.start()
+    for dev in ("pnfs-data", "pnfs-big"):
+        # The emulated device is a systemd unit, so it does not exist the
+        # instant the machine answers after a boot.
+        server.wait_until_succeeds("test -e /dev/mapper/%s" % dev, timeout=180)
+        rcFsck, outFsck = server.execute(
+            "bcachefs fsck -n /dev/mapper/%s 2>&1" % dev)
+        server.log("fsck %s: rc=%d: %s" % (dev, rcFsck, outFsck.strip()[-1500:]))
+        assert rcFsck == 0, \
+            ("fsck found %s inconsistent after the suite (rc=%d): %s" %
+             (dev, rcFsck, outFsck.strip()[-600:]))
   '' + lib.optionalString pgUnitsSweep pgUnitsSweepScript
      + lib.optionalString kmsan kmsanScript;
 }

@@ -93,18 +93,31 @@ actually gets.
 
 ## What is next
 
-### The writeback misalignment the 6.18.66 move exposed
+### Left by the move to 6.18.66 / bcachefs-tools v1.39.7
 
-`nix build .#checks.x86_64-linux.bcachefs` fails at the same-host fsx seed 7
-on the new 6.18.66 base: `bch2_write() misaligned write: bi_size 43520
-block_size 4096`, a 53-sector run ending at `i_size` - a bcachefs writeback
-bug that the 6.18.50 timing hid (doc/gotchas.md 42 has the diagnosis and why
-both obvious fixes are wrong). Everything compiles - kernel, both module
-builds, the C-only and Rust module checks - and the btrfs suite passes on the
-same base, so the update's machinery is sound; the bcachefs suite is red
-until the run builder rounds a dirty run out to whole blocks *and* reserves
-and accounts for the padded sectors. Do not treat this update as verified
-for the bcachefs backend until that lands.
+The update itself is done (doc/gotchas.md 41-45 are what it turned up); what it
+could not close:
+
+- **An extent move over an encoded key is read, not run.** gotcha 43: a mover
+  that reaches a key whose live range is not whole blocks used to panic in the
+  decode path and now copies it as it stands or refuses it. No suite moves an
+  extent. A test wants a file with a sector-granular tail (any size that is not
+  a block multiple, written through the data service) and then a copygc or a
+  rebalance that leaves the options alone - and, separately, the case the fix
+  refuses: a rebalance that *changes* the compression of such a key. Nobody has
+  looked at what a mover does with the refusal (`data_write_encoded_not_whole_extent`):
+  if it retries, that is a hot loop where there used to be a panic. The keys
+  are not only the fork's - an upstream-written extent that an encoded write
+  overwrites part of is split into sector-granular pieces too.
+- **The TLS guard has no test** (gotcha 45): the bed has no `tlshd`.
+- **The data service's quota and ENOSPC behaviour.** An encoded write unit takes
+  no quota reservation (the direct write path does), and it fails with ENOSPC
+  when the range is already allocated and the write only overwrites it (the
+  direct path checks for that). Both predate the update.
+- **The sibling branches are parked on the old bases**: `pool-hot-path` and
+  `promote-on-write` in both checkouts, `nix-emulation-bed` in bcachefs-tools,
+  and the worktrees under `.worktrees/`. They need the same rebase before they
+  are merged.
 
 ### More tests
 

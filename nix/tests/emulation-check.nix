@@ -19,14 +19,23 @@
 { pkgs, lib }:
 
 let
-  # A GCE-shaped network-storage profile: ~0.5 ms one-way, 2 Gbit/s, and a disk
-  # that answers a 4k read in about a millisecond. The disk latency is 1 ms
+  # A GCE-shaped network-storage profile: ~0.5 ms one-way, a rate cap, and a
+  # disk that answers a 4k read in about a millisecond. The disk latency is 1 ms
   # rather than the 0.6 ms measured in production because `dm-delay` counts in
   # whole milliseconds; emulation.nix says what to reach for if that granularity
   # ever matters.
+  #
+  # The cap is 1 Gbit/s, not the 2 Gbit/s the deployment has, because what this
+  # file checks is that a cap *bites*, and that needs the harness's own ceiling
+  # to be comfortably above it (the test insists on 1.2x). The ceiling is a
+  # property of the host, the guest kernel and QEMU, not of anything here: it
+  # measured 2.3-2.4 Gbit/s on nixos-26.05 / 6.18.50 and 1.96-2.03 Gbit/s on
+  # nixos-26.11 / 6.18.66 on the same idle machine, so a 2 Gbit/s profile asked
+  # for the ceiling itself and failed on both. None of the real profiles
+  # (profiles.nix) caps above 200 Mbit/s.
   profile = {
     rttMs = 1.0;
-    rateMbit = 2000;
+    rateMbit = 1000;
     diskLatencyMs = 1;
     diskMBps = 64;
   };

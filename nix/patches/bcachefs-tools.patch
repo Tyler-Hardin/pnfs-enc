@@ -260,10 +260,10 @@ index 9e717a8eb..794f70c89 100644
  enum __bch_read_flags {
  #define x(n)	__BCH_READ_##n,
 diff --git a/fs/data/read.c b/fs/data/read.c
-index b74750c82..2696e5e6b 100644
+index b74750c82..2b9f38b31 100644
 --- a/fs/data/read.c
 +++ b/fs/data/read.c
-@@ -743,6 +743,21 @@ static void bch2_rbio_retry(struct work_struct *work)
+@@ -743,6 +743,32 @@ static void bch2_rbio_retry(struct work_struct *work)
  	int orig_ret = rbio->ret;
  	CLASS(bch_io_failures, failed)();
  
@@ -276,6 +276,17 @@ index b74750c82..2696e5e6b 100644
 +	 * here directly, so this check cannot live only in bch2_rbio_error().
 +	 */
 +	if (unlikely(rbio->flags & BCH_READ_encoded)) {
++		/*
++		 * What the retry below does for an unsplit rbio: the EC
++		 * reconstruct punt gets here without bch2_read_endio() having
++		 * restored the caller's end_io, and bch2_rbio_done() completes
++		 * through bi_end_io - which is still bch2_read_endio(), so the
++		 * completion would run a second endio pass over a buffer that
++		 * was never filled and report it as a good payload.
++		 */
++		if (!rbio->split)
++			rbio->bio.bi_end_io = rbio->end_io;
++
 +		rbio = bch2_rbio_free(rbio);
 +		rbio->ret = orig_ret;
 +		bch2_rbio_done(rbio);
@@ -285,7 +296,7 @@ index b74750c82..2696e5e6b 100644
  	flags &= ~BCH_READ_hard_require_read_device;
  
  	event_inc_trace(c, data_read_retry, buf,
-@@ -890,7 +905,8 @@ static int bch2_rbio_error(struct bch_read_bio *rbio, int ret)
+@@ -890,7 +916,8 @@ static int bch2_rbio_error(struct bch_read_bio *rbio, int ret)
  	bch2_rbio_parent(rbio)->saw_error = true;
  
  	if (!(rbio->flags & BCH_READ_in_retry)) {
@@ -295,7 +306,7 @@ index b74750c82..2696e5e6b 100644
  			bch2_rbio_punt(rbio, bch2_rbio_retry, RBIO_CONTEXT_UNBOUND, system_dfl_wq);
  		} else {
  			rbio = bch2_rbio_free(rbio);
-@@ -1026,7 +1042,14 @@ static int __bch2_read_endio_work(struct bch_read_bio *rbio)
+@@ -1026,7 +1053,14 @@ static int __bch2_read_endio_work(struct bch_read_bio *rbio)
  	if (unlikely(rbio->narrow_crcs) && csum_good)
  		bch2_rbio_narrow_crcs(rbio);
  
@@ -311,7 +322,7 @@ index b74750c82..2696e5e6b 100644
  		/* Adjust crc to point to subset of data we want: */
  		crc.offset     += rbio->offset_into_extent;
  		crc.live_size	= bvec_iter_sectors(rbio->bvec_iter);
-@@ -1611,17 +1634,14 @@ int __bch2_read_extent(struct btree_trans *trans,
+@@ -1611,17 +1645,14 @@ int __bch2_read_extent(struct btree_trans *trans,
  	}
  
  	bool narrow_crcs = !orig->data_update &&
@@ -331,7 +342,7 @@ index b74750c82..2696e5e6b 100644
  		/*
  		 * For data updates, iter.bi_size can be bigger than the key - it's just
  		 * the buffer size, we're not trying to read a specific amount of data
-@@ -1639,9 +1659,29 @@ int __bch2_read_extent(struct btree_trans *trans,
+@@ -1639,9 +1670,29 @@ int __bch2_read_extent(struct btree_trans *trans,
  
  		iter.bi_size = pick.crc.compressed_size << 9;
  		read_full = true;
@@ -391,7 +402,7 @@ index 5ddf7da8c..bdbbbfc5a 100644
  	for_each_set_bit(i, devs.d, BCH_SB_MEMBERS_MAX) {
  		if (bch2_dev_list_has_dev(*devs_have, i))
 diff --git a/fs/data/write.c b/fs/data/write.c
-index 2695b5a3c..7c77439c9 100644
+index 2695b5a3c..882c03ccf 100644
 --- a/fs/data/write.c
 +++ b/fs/data/write.c
 @@ -1584,11 +1584,19 @@ static void init_append_extent(struct bch_write_op *op,
@@ -416,7 +427,7 @@ index 2695b5a3c..7c77439c9 100644
  	e->k.bversion	= version;
  
  	if (crc.csum_type ||
-@@ -1773,8 +1781,38 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
+@@ -1773,8 +1781,51 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
  
  	BUG_ON(bio_sectors(bio) != op->crc.compressed_size);
  
@@ -450,14 +461,27 @@ index 2695b5a3c..7c77439c9 100644
 +	 * that quietly turned into permanent space amplification rather than
 +	 * a one-off.
 +	 */
++	/*
++	 * A key whose live range is not a whole number of blocks cannot be
++	 * decompressed and written back: the plaintext is live_size sectors, and
++	 * bch2_write_extent() takes whole blocks only (it BUG()s on anything
++	 * else).  Encoded writes make such keys - a key ends where the request's
++	 * data ends, to the sector, see bch2_encoded_write_unit() - and upstream
++	 * never does, so a mover that reaches one (copygc, rebalance, evacuate,
++	 * scrub) would panic in the decode path below.  Such a key is copied as
++	 * it stands, as the encoded-extent serving path does, or refused.
++	 */
++	const bool as_is_only = (op->flags & BCH_WRITE_encoded_only) ||
++		((op->crc.live_size << 9) & (block_bytes(c) - 1));
++
 +	if (op->crc.live_size &&
-+	    ((op->flags & BCH_WRITE_encoded_only)
++	    (as_is_only
 +	     ? op->crc.offset + op->crc.live_size <= op->crc.uncompressed_size
 +	     : op->crc.live_size == op->crc.uncompressed_size) &&
  	    op->crc.uncompressed_size <= c->opts.encoded_extent_max >> 9 &&
  	    op->crc.compressed_size <= wp->sectors_free &&
  	    (bch2_csum_type_is_encryption(op->crc.csum_type) ==
-@@ -1825,6 +1863,20 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
+@@ -1825,6 +1876,20 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
  		return bch_err_throw(c, write_encoded_as_is);
  	}
  
@@ -470,7 +494,7 @@ index 2695b5a3c..7c77439c9 100644
 +	 * failure; anything else means the caller's payload is not legal, and
 +	 * is refused.
 +	 */
-+	if (op->flags & BCH_WRITE_encoded_only)
++	if (as_is_only)
 +		return op->crc.compressed_size > wp->sectors_free
 +			? bch_err_throw(c, data_write_need_fresh_buckets)
 +			: bch_err_throw(c, data_write_encoded_not_whole_extent);
@@ -478,7 +502,7 @@ index 2695b5a3c..7c77439c9 100644
  	/*
  	 * If the data is compressed and we couldn't write the entire extent as
  	 * is, we have to decompress it:
-@@ -2557,8 +2609,18 @@ again:
+@@ -2557,8 +2622,18 @@ again:
  						  op->watermark,
  						  op->flags,
  						  !io_in_flight ? &op->cl : NULL);
@@ -498,7 +522,7 @@ index 2695b5a3c..7c77439c9 100644
  			int ret2 = PTR_ERR_OR_ZERO(req) ?:
  			bch2_alloc_sectors_req(trans, req, op->write_point, &wp);
  
-@@ -2784,7 +2846,16 @@ CLOSURE_CALLBACK(bch2_write)
+@@ -2784,7 +2859,16 @@ CLOSURE_CALLBACK(bch2_write)
  	data_len = min_t(u64, bio->bi_iter.bi_size,
  			 op->new_i_size - (op->pos.offset << 9));
  
@@ -515,11 +539,28 @@ index 2695b5a3c..7c77439c9 100644
  	    data_len <= min(block_bytes(c) / 2, 1024U)) {
  		bch2_write_data_inline(op, data_len);
  		return;
+diff --git a/fs/data/write.h b/fs/data/write.h
+index bd7aa5fa8..2d90c436d 100644
+--- a/fs/data/write.h
++++ b/fs/data/write.h
+@@ -35,7 +35,11 @@ int bch2_extent_update(struct btree_trans *, subvol_inum,
+ static inline void bch2_write_op_init(struct bch_write_op *op, struct bch_fs *c,
+ 				      struct bch_inode_opts opts)
+ {
+-	BUILD_BUG_ON(__BCH_WRITE_convert_unwritten >= BITS_PER_TYPE(op->flags));
++	/*
++	 * Every flag has to fit the word.  This used to name the last flag
++	 * (convert_unwritten); the list has grown past it, so count them.
++	 */
++	BUILD_BUG_ON(__BCH_WRITE_NR > BITS_PER_TYPE(op->flags));
+ 
+ 	op->c			= c;
+ 	op->end_io		= NULL;
 diff --git a/fs/data/write_types.h b/fs/data/write_types.h
-index 80563a04e..962376748 100644
+index 80563a04e..d73cfa473 100644
 --- a/fs/data/write_types.h
 +++ b/fs/data/write_types.h
-@@ -29,7 +29,8 @@
+@@ -29,12 +29,14 @@
  	x(replicas_best_effort)		\
  	x(in_worker)			\
  	x(submitted)			\
@@ -529,7 +570,13 @@ index 80563a04e..962376748 100644
  
  enum __bch_write_flags {
  #define x(f)	__BCH_WRITE_##f,
-@@ -84,7 +85,12 @@ struct bch_write_op {
+ 	BCH_WRITE_FLAGS()
+ #undef x
++	__BCH_WRITE_NR,
+ };
+ 
+ enum bch_write_flags {
+@@ -84,7 +86,12 @@ struct bch_write_op {
  #endif
  
  	unsigned		written; /* sectors */
@@ -543,7 +590,7 @@ index 80563a04e..962376748 100644
  	s16			error; /* dio write path expects it to hold -ERESTARTSYS... */
  	u8			io_error;
  
-@@ -138,6 +144,13 @@ struct bch_write_op {
+@@ -138,6 +145,13 @@ struct bch_write_op {
  	 *
  	 * So the three layers are: @opts is policy, @csum_type is intent, @crc
  	 * is fact. Anything that changes the buffer must update @crc with it.
@@ -1856,7 +1903,7 @@ index 000000000..a0d876c22
 +
 +#endif /* CONFIG_ENCODED_EXTENT_CODECS */
 diff --git a/fs/errcode.h b/fs/errcode.h
-index 0fdc4f530..8a5797b76 100644
+index 0fdc4f530..e0d877f2a 100644
 --- a/fs/errcode.h
 +++ b/fs/errcode.h
 @@ -643,7 +643,15 @@
@@ -1876,14 +1923,6 @@ index 0fdc4f530..8a5797b76 100644
  
  /*
   * BCH_ERR_MAX is one past the highest errcode number, wherever that entry sits
-@@ -656,7 +664,6 @@ union bch_errcode_max {
- 	BCH_ERRCODES()
- #undef x
- };
--
- enum bch_errcode {
- 	BCH_ERR_START		= 2048,
- #define x(class, err, nr) BCH_ERR_##err = BCH_ERR_START + nr,
 diff --git a/fs/init/fs.c b/fs/init/fs.c
 index 9ea5c3762..4de7e8d67 100644
 --- a/fs/init/fs.c
@@ -1940,6 +1979,24 @@ index d776d902a..d0c796478 100644
  	x(erasure_code,			u16,				\
  	  OPT_FS|OPT_INODE|OPT_FORMAT|OPT_MOUNT_OLD|OPT_RUNTIME,	\
  	  OPT_BOOL(),							\
+diff --git a/fs/vfs/buffered.c b/fs/vfs/buffered.c
+index 1c6df67d6..e54067682 100644
+--- a/fs/vfs/buffered.c
++++ b/fs/vfs/buffered.c
+@@ -773,6 +773,13 @@ do_io:
+ 	s = bch2_folio(folio);
+ 	BUG_ON(!s);
+ 
++	/*
++	 * The runs below are made of whole blocks only if the sector states
++	 * change on block boundaries only - see the function.  Before the
++	 * reservation, which is what covers the sectors this dirties.
++	 */
++	bch2_folio_dirty_partial_blocks(c, inode, folio);
++
+ 	/*
+ 	 * Things get really hairy with errors during writeback:
+ 	 */
 diff --git a/fs/vfs/fs.c b/fs/vfs/fs.c
 index da7e4028b..360a124b3 100644
 --- a/fs/vfs/fs.c
@@ -1988,3 +2045,98 @@ index a85ff92cc..4cc98048a 100644
  static inline unsigned inode_state_read(struct inode *inode)
  {
  	return inode->i_state;
+diff --git a/fs/vfs/pagecache.c b/fs/vfs/pagecache.c
+index 6614682de..12ccec39a 100644
+--- a/fs/vfs/pagecache.c
++++ b/fs/vfs/pagecache.c
+@@ -651,6 +651,76 @@ void bch2_set_folio_undirty(struct bch_fs *c,
+ 	bch2_i_sectors_acct(c, inode, NULL, dirty_sectors);
+ }
+ 
++/*
++ * Make every block of @folio that is only partly written wholly so.
++ *
++ * Writeback builds its bios from runs of sectors that are at least
++ * SECTOR_dirty, and bch2_write() takes whole blocks only. Upstream can leave
++ * that to chance because an extent's keys are whole blocks, so the sector
++ * states bch2_folio_set() reads from the btree change only on block
++ * boundaries, and bch2_set_folio_dirty() rounds what it dirties to blocks.
++ *
++ * Encoded writes break the first half of that. A key ends where the request's
++ * data ends, to the sector (bch2_encoded_write_unit(): the rest of the block is
++ * the file's own bytes, which the peer did not send and may not have right), so
++ * a block can be allocated for its first sectors and unallocated for the rest -
++ * at the end of a file, a key ending in i_size's block always. A run that takes
++ * in the allocated part of such a block starts or ends inside it, and
++ * bch2_write() refuses it as a misaligned write.
++ *
++ * The block has to go out whole, then: its other sectors are the file's too -
++ * zeros, where there is a hole or the folio was zeroed past i_size - and an
++ * allocated sector in a dirty folio is rewritten regardless, because the
++ * folio's dirty bit is all that says the page cache is newer (an overwrite of
++ * allocated data leaves the sector allocated). So take those sectors on the
++ * way the dirtying path would have, as dirty, with the same i_sectors
++ * accounting; the reservation is then made for them with the rest of the folio
++ * by bch2_get_folio_disk_reservation(), as for any dirty sector.
++ *
++ * Skipping the block instead is not an option: __bch2_truncate_folio() zeroes
++ * the tail of a partial block and relies on the allocated sectors' rewrite to
++ * get it to disk.
++ */
++void bch2_folio_dirty_partial_blocks(struct bch_fs *c,
++				     struct bch_inode_info *inode,
++				     struct folio *folio)
++{
++	struct bch_folio *s = bch2_folio(folio);
++	const unsigned bsectors = block_sectors(c);
++	const unsigned sectors = folio_sectors(folio);
++	int dirty_sectors = 0;
++
++	BUG_ON(!s);
++	EBUG_ON(sectors % bsectors);
++
++	scoped_guard(spinlock, &s->lock)
++		for (unsigned first = 0; first < sectors; first += bsectors) {
++			bool written = false, clean = false;
++			unsigned i;
++
++			for (i = first; i < first + bsectors; i++) {
++				if (s->s[i].state >= SECTOR_dirty)
++					written = true;
++				else
++					clean = true;
++			}
++
++			if (!written || !clean)
++				continue;
++
++			for (i = first; i < first + bsectors; i++) {
++				if (s->s[i].state >= SECTOR_dirty)
++					continue;
++
++				dirty_sectors += s->s[i].state == SECTOR_unallocated;
++				bch2_folio_sector_set(folio, s, i,
++						folio_sector_dirty(s->s[i].state));
++			}
++		}
++
++	bch2_i_sectors_acct(c, inode, NULL, dirty_sectors);
++}
++
+ bool bch2_set_folio_dirty(struct bch_fs *c,
+ 			  struct bch_inode_info *inode,
+ 			  struct folio *folio,
+diff --git a/fs/vfs/pagecache.h b/fs/vfs/pagecache.h
+index fab5a4bf4..2d5350a21 100644
+--- a/fs/vfs/pagecache.h
++++ b/fs/vfs/pagecache.h
+@@ -180,6 +180,9 @@ void bch2_set_folio_undirty(struct bch_fs *c,
+ 			    struct bch_inode_info *inode,
+ 			    struct folio *folio,
+ 			    size_t offset, size_t len);
++void bch2_folio_dirty_partial_blocks(struct bch_fs *,
++				     struct bch_inode_info *,
++				     struct folio *);
+ bool bch2_set_folio_dirty(struct bch_fs *,
+ 			  struct bch_inode_info *,
+ 			  struct folio *,

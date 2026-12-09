@@ -36,6 +36,10 @@ The data service does not invent authorization; it uses nfsd's own.
 - A mount that is not AUTH_UNIX is offered no layout rather than a downgrade, so
   a `sec=krb5` export behaves as ordinary NFS. The data service's own RPC client
   is created with the mount's credentials.
+- A mount that asked for transport security (`xprtsec=tls` or `mtls`) is offered
+  no layout either: the data service has no TLS of its own, and a layout would
+  send the file's data in the clear beside a connection that was made
+  encrypted. Such a mount behaves as ordinary NFS, on the TLS session.
 
 ## What the filesystem half guarantees
 

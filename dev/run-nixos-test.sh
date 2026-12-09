@@ -13,10 +13,10 @@
 # The kernel is 6.18 LTS (6.18.66 from nixpkgs 26.11), the base the feature and
 # the patch are built against. nixpkgs comes from this repository's flake lock
 # (nixos-26.11, kernel 6.18.66) rather than the flake registry, whose nixpkgs is
-# whatever the machine was built with (26.05, kernel 6.18.50, at the time of
-# writing) - a test built from the registry's kernel would not be the kernel the
-# flake packages. The tests live in nix/tests/ and are read from there, so this
-# passes an impure expression. Extra arguments go to nix build.
+# whatever the machine was built with (26.05, kernel 6.18.64, when this was
+# checked) - a test built from the registry's kernel would not be the kernel
+# the flake packages. The tests live in nix/tests/ and are read from there, so
+# this passes an impure expression. Extra arguments go to nix build.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)

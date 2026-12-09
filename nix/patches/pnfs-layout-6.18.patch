@@ -5067,10 +5067,10 @@ index 55744bb78..343fbf99c 100644
  nfsd-$(CONFIG_NFSD_FLEXFILELAYOUT) += flexfilelayout.o flexfilelayoutxdr.o
 diff --git a/fs/nfsd/bcachefs_layout.c b/fs/nfsd/bcachefs_layout.c
 new file mode 100644
-index 000000000..9590fb386
+index 000000000..4cb5e9d49
 --- /dev/null
 +++ b/fs/nfsd/bcachefs_layout.c
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,255 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * pNFS layout type for bcachefs encoded extents: the server side.
@@ -5107,6 +5107,7 @@ index 000000000..9590fb386
 +#include <linux/nfs4.h>
 +#include <linux/nfsd/debug.h>
 +#include <linux/sunrpc/addr.h>
++#include <linux/sunrpc/svc_xprt.h>
 +#include <linux/encoded_extent.h>
 +#include <linux/encoded_extent_ds.h>
 +
@@ -5188,6 +5189,16 @@ index 000000000..9590fb386
 +	 * service both authenticates and authorizes.
 +	 */
 +	if (rqstp->rq_cred.cr_flavor != RPC_AUTH_UNIX)
++		return nfserr_layouttrylater;
++
++	/*
++	 * The same goes for a mount that asked for transport security
++	 * (xprtsec=tls or mtls): the data service has no TLS of its own, so
++	 * the layout would send the file's data in the clear, on a side
++	 * channel beside a connection the administrator made encrypted.
++	 * Decline it as for GSS, and the mount's I/O stays on the TLS session.
++	 */
++	if (test_bit(XPT_TLS_SESSION, &rqstp->rq_xprt->xpt_flags))
 +		return nfserr_layouttrylater;
 +
 +	/*
