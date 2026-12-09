@@ -653,9 +653,14 @@ position in this list, and `nix/tests/` refers to them by number.
     the block size has one at its tail, and the first time a mover touches it
     the kernel oopses. The suites never move an extent, so it was never seen.
     A key whose live range is not whole blocks is now copied as it stands (what
-    the serving path does for it) or refused with an error, never decoded. This
-    is read, not exercised: a test needs an extent move (copygc or a rebalance
-    with the options unchanged) over a file with a sector-granular tail.
+    the serving path does for it) or refused with an error, never decoded.
+    `nix build .#checks.x86_64-linux.encoded-move` exercises it: a file written
+    through the data service with a tail that is not whole blocks, then
+    `bcachefs device evacuate` on the device it is on. On the module without the
+    fix the evacuation hangs and the server oopses (`kernel BUG at
+    fs/bcachefs/data/write.c:1633`, `BUG_ON(output_available & (block_size -
+    1))`); with it, it completes, the bytes and the key are unchanged, the moved
+    key is still served through the data service, and fsck is clean.
 
 44. **A clean auto-merge is not a correct merge when the fork's hunk is an early
     return.** v1.39.7 added `rbio->bio.bi_end_io = rbio->end_io` to
@@ -674,8 +679,15 @@ position in this list, and `nix/tests/` refers to them by number.
     declined a mount that asked for transport security: its metadata went over
     TLS and its file data over a plaintext side channel to the data service's
     own port. A LAYOUTGET that arrived over a TLS session is now declined the
-    same way, so the mount's I/O stays on the TLS connection. Not covered by a
-    suite: the bed has no TLS (needs `tlshd` and certificates).
+    same way, so the mount's I/O stays on the TLS connection.
+    `nix build .#checks.x86_64-linux.encoded-tls` covers it: a TLS mount and a
+    plain control (on another machine, gotcha 48) with the same bytes through
+    each. Against the kernel without the guard the TLS mount is handed a layout
+    segment and two writes and four reads go to the plaintext service; with it
+    nothing does. Certificates and `tlshd` are nixpkgs' own test's recipe, with
+    `tlshd` run as root (its DynamicUser cannot read a 0600 key) and the client
+    anonymous - a client that presents a certificate is a mutual session, which
+    an `xprtsec=tls` export refuses.
 
 46. **An encoded write did not reserve quota, and refused an overwrite for want of
     space it did not need.** Both are things `bch2_direct_write()` does and the
@@ -717,3 +729,68 @@ position in this list, and `nix/tests/` refers to them by number.
     `nix build .#checks.x86_64-linux.encoded-limits` runs it (a boot, not a
     build: it shares the bcachefs suite's kernel and module through
     `nix/tests/kernel-bed.nix`).
+
+47. **A decline the client does not take as final stalls every I/O for minutes.**
+    The layout driver declines a LAYOUTGET for reasons that do not change for the
+    life of a mount - a mount that is not AUTH_UNIX, one over TLS, a filesystem
+    whose unit the read path cannot carry - and answered
+    `NFS4ERR_LAYOUTTRYLATER`, on the reading that it means "use the MDS for
+    now". The Linux client reads it as a conflict with another client:
+    `nfs4_layoutget_handle_exception()` says "we retry for a little while, and
+    then eventually give up", and it does - it re-sends the LAYOUTGET with a
+    growing delay and does no I/O in the meantime. Measured on a mount with
+    `xprtsec=tls`: a 1 MiB write took 180 s and the read of it 376 s, the client
+    sending a LAYOUTGET every 15-30 s and never a WRITE, where the same transfer
+    through the data service took half a second. The `sec=krb5` decline had had
+    that cost all along. Smaller transfers did not help (721 s to read with a
+    64 KiB `rsize`): it is a timer, not a size. The right status is
+    `NFS4ERR_LAYOUTUNAVAILABLE`, which the client documents as "we are not
+    supposed to use pnfs on the file ... go inband": it falls back at once and
+    asks again after its own window, and the block layout driver returns it for
+    its own cannot-serve cases. The fork's three declines now do, and
+    `encoded-tls` bounds the TLS mount's I/O (a driver-side deadline: the
+    driver's one shell per machine blocks behind a process in a hard NFS wait,
+    so an in-shell `timeout` never fires) and fails in 76 s, with the reason, on
+    the old status. How it was found is the lesson: the TLS test passed, slowly, and a pass that takes ten
+    minutes for one megabyte is a finding, not a pass.
+
+48. **Two mounts of one server are one client, whatever the second asked for.**
+    Found writing the TLS test, and it decides how such a test can be built.
+    The Linux client keeps one `nfs_client` - one connection, one transport
+    policy - per server, and a second mount joins it rather than making its own:
+    a plain mount made after a TLS one came up as `xprtsec=tls`, and one made
+    *before* it had the TLS mount refused by the export for arriving on a
+    plaintext connection (`LOOKUP` -> `NFS4ERR_WRONGSEC`, then a mount error that
+    says only "Operation not permitted"). Mounting through the server's other
+    address does not help: NFSv4.1 trunking detection merges clients that report
+    the same server identity. So a control that must be *plain* while another
+    mount is *TLS* has to be a different machine. The same goes for any test of
+    a per-mount property - sec flavour, transport security, an `nconnect` count -
+    that mounts the same server twice from one client and trusts the second
+    mount's `/proc/mounts` line (the shared mount reports the options it was
+    asked for, not the ones in force).
+
+49. **At a 512-byte block size the stored tail of a file written through the data
+    service was wrong - open, not root-caused.** Found setting up `encoded-move`.
+    `bcachefs format` takes the block size from the device, and the small
+    emulated devices these checks use (256-512 MiB) got **512**, where the
+    suites' 4 GiB devices and a deployment's get 4096 - so the first version of
+    the move test was exercising a configuration nothing else does, and had to
+    pin `--block_size=4096` (as `encoded-limits` and `encoded-tls` now do). On
+    that first version, a 1 MiB + 1000 byte file written through the layout read
+    back with its tail wrong on **32 of 54 runs** (one and two devices, five
+    shapes of write - a single write, two writes, an append, a write then `sync`,
+    and a bare 1000-byte file; the one batch with a single device and the plain
+    two-write shape stored it right 6 times out of 6, so it is not uniform) and on
+    **0 of 18** at 4096: bytes either zero or random-looking, the same
+    through the server's buffered read, its direct read and the client, so it is
+    what is *stored*, not what one reader returns. Random-looking is the worrying
+    part: it reads like uninitialised memory reaching the extent. The extent keys
+    in one corrupt run were 512-byte (one-sector) keys with `c_size 1`, and the
+    key for the tail was a 2-sector key; what the encoded write put in the
+    sectors the request did not cover was not examined. Not investigated further,
+    because no configuration this project targets formats at 512, but it is a
+    data-integrity bug on a path that is reachable, and the failing run is easy
+    to reproduce: `bcachefs format --block_size=512`, write 1 MiB + 1000 bytes
+    through a pNFS mount, compare the last 1000 bytes.
+

@@ -178,10 +178,12 @@ pkgs.testers.nixosTest {
 
     # --- two filesystems, one with user quotas ---------------------------------
     # usrquota is a format-time option; compression is the filesystem default, so
-    # that a client's zstd unit is the policy and not a policy mismatch.
-    server.succeed("mkfs.bcachefs -f -L limq --replicas=1 --compression=zstd "
+    # that a client's zstd unit is the policy and not a policy mismatch. The block
+    # size is pinned: format takes it from the device, and a small one gets 512
+    # where the suites' devices and a deployment's get 4096.
+    server.succeed("mkfs.bcachefs -f -L limq --block_size=4096 --replicas=1 --compression=zstd "
                    "--usrquota /dev/mapper/lim-quota")
-    server.succeed("mkfs.bcachefs -f -L limf --replicas=1 --compression=zstd "
+    server.succeed("mkfs.bcachefs -f -L limf --block_size=4096 --replicas=1 --compression=zstd "
                    "/dev/mapper/lim-full")
     server.succeed("mkdir -p /srv/export/quota /srv/export/full")
     server.succeed("mount -t bcachefs /dev/mapper/lim-quota /srv/export/quota")

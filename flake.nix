@@ -118,6 +118,13 @@
           # and let through over data it already has. Two small filesystems and
           # the bcachefs suite's own kernel, so a boot and not a build.
           encoded-limits = import ./nix/tests/encoded-limits.nix { inherit pkgs src; lib = pkgs.lib; };
+          # What a mover does with a key an encoded write made - one that is not
+          # whole blocks: written through the data service, then moved by
+          # evacuating its device. It used to panic the kernel.
+          encoded-move = import ./nix/tests/encoded-move.nix { inherit pkgs src; lib = pkgs.lib; };
+          # A mount that asked for transport security is not offered the plaintext
+          # data service: a TLS mount and a plain one, the same bytes through each.
+          encoded-tls = import ./nix/tests/encoded-tls.nix { inherit pkgs src; lib = pkgs.lib; };
           bcachefs-module-c = import ./nix/checks/bcachefs-module-c.nix { inherit pkgs src; };
           bcachefs-module-rust = import ./nix/checks/bcachefs-module-rust.nix { inherit pkgs src; };
         });

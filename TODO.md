@@ -95,21 +95,25 @@ actually gets.
 
 ### Left by the move to 6.18.66 / bcachefs-tools v1.39.7
 
-The update itself is done (doc/gotchas.md 41-46 are what it turned up); what it
+The update itself is done (doc/gotchas.md 41-48 are what it turned up); what it
 could not close:
 
-- **An extent move over an encoded key is read, not run.** gotcha 43: a mover
-  that reaches a key whose live range is not whole blocks used to panic in the
-  decode path and now copies it as it stands or refuses it. No suite moves an
-  extent. A test wants a file with a sector-granular tail (any size that is not
-  a block multiple, written through the data service) and then a copygc or a
-  rebalance that leaves the options alone - and, separately, the case the fix
-  refuses: a rebalance that *changes* the compression of such a key. Nobody has
-  looked at what a mover does with the refusal (`data_write_encoded_not_whole_extent`):
-  if it retries, that is a hot loop where there used to be a panic. The keys
-  are not only the fork's - an upstream-written extent that an encoded write
-  overwrites part of is split into sector-granular pieces too.
-- **The TLS guard has no test** (gotcha 45): the bed has no `tlshd`.
+- **Encoded writes at a 512-byte block size store a wrong tail (gotcha 49).** Zero
+  or random-looking bytes in the last sectors of a file written through the data
+  service, 32 of 54 runs, 0 of 18 at 4096. Possibly uninitialised memory in the
+  file. Unreproduced under any shape this project ships, unexplained, and worth
+  an afternoon before anyone formats a small device and exports it.
+- **A mover that must *change* a sector-granular key.** `encoded-move` moves such
+  a key as it stands, which is the only kind of move there is for it. A rebalance
+  that wants to recompress one has to decode it, and a key that is not whole
+  blocks cannot be decoded and written back, so the write path refuses it. What
+  the mover does with the refusal is unlooked-at: if it retries, that is a hot
+  loop where there used to be a panic. The keys are not only the fork's - an
+  upstream-written extent that an encoded write overwrites part of is split into
+  sector-granular pieces too.
+- **`sec=krb5` is not tested.** The three declines share a status now and the TLS
+  one is tested; the AUTH_UNIX check beside it is the same line, but it has no
+  kerberos bed behind it.
 - **The sibling branches are parked on the old bases**: `pool-hot-path` and
   `promote-on-write` in both checkouts, `nix-emulation-bed` in bcachefs-tools,
   and the worktrees under `.worktrees/`. They need the same rebase before they

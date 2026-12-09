@@ -5067,10 +5067,10 @@ index 55744bb78..343fbf99c 100644
  nfsd-$(CONFIG_NFSD_FLEXFILELAYOUT) += flexfilelayout.o flexfilelayoutxdr.o
 diff --git a/fs/nfsd/bcachefs_layout.c b/fs/nfsd/bcachefs_layout.c
 new file mode 100644
-index 000000000..4cb5e9d49
+index 000000000..462b5b01b
 --- /dev/null
 +++ b/fs/nfsd/bcachefs_layout.c
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,264 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * pNFS layout type for bcachefs encoded extents: the server side.
@@ -5173,11 +5173,20 @@ index 000000000..4cb5e9d49
 +	 * A backend that says it cannot serve this filesystem at all - a unit
 +	 * larger than its read path can carry, which it has already logged
 +	 * about - gets no layout. Handing one out would send the client to a
-+	 * service that refuses every range, and NFS4ERR_LAYOUTTRYLATER is
-+	 * exactly "use the MDS for now, ask me again later".
++	 * service that refuses every range, and NFS4ERR_LAYOUTUNAVAILABLE is
++	 * "do not use pNFS on this file": the client goes in-band at once and
++	 * asks again only after its own retry window.
++	 *
++	 * Not NFS4ERR_LAYOUTTRYLATER, though that reads like "use the MDS for
++	 * now": the Linux client takes it for a conflict with another client
++	 * and *retries the LAYOUTGET with a growing delay* before giving up
++	 * (nfs4_layoutget_handle_exception()), so every I/O on the mount waits
++	 * minutes for the fallback. Seen: a 1 MiB write took 180 s and a read of
++	 * it 376 s. A decline that does not change for the life of the mount is
++	 * UNAVAILABLE, as the block layout driver treats its own.
 +	 */
 +	if (!ops->unit_max(inode))
-+		return nfserr_layouttrylater;
++		return nfserr_layoutunavailable;
 +
 +	/*
 +	 * The data service authenticates AUTH_NULL/AUTH_UNIX and checks the
@@ -5189,7 +5198,7 @@ index 000000000..4cb5e9d49
 +	 * service both authenticates and authorizes.
 +	 */
 +	if (rqstp->rq_cred.cr_flavor != RPC_AUTH_UNIX)
-+		return nfserr_layouttrylater;
++		return nfserr_layoutunavailable;
 +
 +	/*
 +	 * The same goes for a mount that asked for transport security
@@ -5199,7 +5208,7 @@ index 000000000..4cb5e9d49
 +	 * Decline it as for GSS, and the mount's I/O stays on the TLS session.
 +	 */
 +	if (test_bit(XPT_TLS_SESSION, &rqstp->rq_xprt->xpt_flags))
-+		return nfserr_layouttrylater;
++		return nfserr_layoutunavailable;
 +
 +	/*
 +	 * A layout is what tells a client where the data service is, so this is
