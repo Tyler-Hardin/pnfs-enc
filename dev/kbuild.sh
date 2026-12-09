@@ -46,9 +46,16 @@ esac
 if [ "$mode" = test-config ]; then
 	# The test's kernel, and so its config: any node has the same one, and the
 	# node names are the driver's (server/client), not the test's file name.
+	# nixpkgs from the flake lock, not the registry: this has to be the same
+	# nixpkgs, and so the same kernel, that the test builds.
 	expr='
 let
-  pkgs = import (builtins.getFlake "nixpkgs") { system = "x86_64-linux"; };
+  lock = builtins.fromJSON (builtins.readFile '"$root"'/flake.lock);
+  np = lock.nodes.nixpkgs.locked;
+  pkgs = import (builtins.fetchTarball {
+    url = "https://github.com/NixOS/nixpkgs/archive/${np.rev}.tar.gz";
+    sha256 = np.narHash;
+  }) { system = "x86_64-linux"; };
   test = import '"$root/nix/tests/$test_file"' { inherit pkgs; lib = pkgs.lib; };
   nodes = builtins.attrNames test.nodes;
 in test.nodes.${builtins.head nodes}.boot.kernelPackages.kernel.configfile
@@ -60,7 +67,7 @@ in test.nodes.${builtins.head nodes}.boot.kernelPackages.kernel.configfile
 	# The release string has to come out exactly as the nix kernel's, because the
 	# initrd and the module tree the test mounts are still nix's, under
 	# lib/modules/$(uname -r).  nix builds from a tarball, so its release is a
-	# plain "6.18.50"; this is a git checkout, and the config has
+	# plain "6.18.66"; this is a git checkout, and the config has
 	# CONFIG_LOCALVERSION_AUTO=y, so setlocalversion would append
 	# "-00010-g096fb3e8c8" - and then nothing loads and the initrd hangs for the
 	# 300 s boot timeout looking for the root device.  Disable it.
@@ -97,7 +104,12 @@ fi
 # expression lives in a single-quoted shell string).
 exec nix develop --impure --expr '
 let
-  pkgs = import (builtins.getFlake "nixpkgs") { system = "x86_64-linux"; };
+  lock = builtins.fromJSON (builtins.readFile '"$root"'/flake.lock);
+  np = lock.nodes.nixpkgs.locked;
+  pkgs = import (builtins.fetchTarball {
+    url = "https://github.com/NixOS/nixpkgs/archive/${np.rev}.tar.gz";
+    sha256 = np.narHash;
+  }) { system = "x86_64-linux"; };
   k = pkgs.linuxPackages.kernel;
 in
 pkgs.mkShell {
@@ -112,7 +124,7 @@ cd '$src'
 # tree that is not at a signed/annotated tag, unless LOCALVERSION is set - and
 # the nix kernel's release (from a tarball) has no suffix at all.  Together with
 # LOCALVERSION_AUTO off in the config, this makes \$(make kernelrelease) come out
-# as plain '6.18.50', which is what the module tree is named.
+# as plain '6.18.66', which is what the module tree is named.
 export LOCALVERSION=""
 make olddefconfig
 make -j\$(nproc) prepare

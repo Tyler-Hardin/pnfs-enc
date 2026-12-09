@@ -93,6 +93,19 @@ actually gets.
 
 ## What is next
 
+### The writeback misalignment the 6.18.66 move exposed
+
+`nix build .#checks.x86_64-linux.bcachefs` fails at the same-host fsx seed 7
+on the new 6.18.66 base: `bch2_write() misaligned write: bi_size 43520
+block_size 4096`, a 53-sector run ending at `i_size` - a bcachefs writeback
+bug that the 6.18.50 timing hid (doc/gotchas.md 42 has the diagnosis and why
+both obvious fixes are wrong). Everything compiles - kernel, both module
+builds, the C-only and Rust module checks - and the btrfs suite passes on the
+same base, so the update's machinery is sound; the bcachefs suite is red
+until the run builder rounds a dirty run out to whole blocks *and* reserves
+and accounts for the padded sectors. Do not treat this update as verified
+for the bcachefs backend until that lands.
+
 ### More tests
 
 Still not covered: reconnect and retry mid-request (the failure-mode test drops

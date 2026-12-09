@@ -559,3 +559,66 @@ position in this list, and `nix/tests/` refers to them by number.
     lesson: a clean build and a passing-elsewhere test prove the patch
     applies and the tree is consistent, never that a specific edit is in
     the patch at all.
+
+41. **A stable update can add a mainline API an out-of-tree compat layer
+    already provides.** Moving to nixpkgs 26.11 moved the kernel from 6.18.50
+    to 6.18.66, and 6.18.66 backports `d8753f788ab4` ("fs: provide accessors
+    for ->i_state", Stable-dep-of `8ee09f597763`) - accessors upstream
+    expected to land in mainline 6.19, and the point bcachefs-tools'
+    `fs/vfs/fs.h` gates its compat definitions on. On 6.18.66 the kernel
+    defines `inode_state_read()`, `inode_state_read_once()` and
+    `inode_state_set_raw()` too, so every module translation unit that
+    included that header died with "redefinition of 'inode_state_read'" and
+    the module did not build at all. The gate now names the backport
+    (`KERNEL_VERSION(6,18,66)`), which also covers mainline 6.19 and later
+    because those compare greater; naming the release an API is *expected* in
+    is not the same as naming the release that carries it when a stable branch
+    backports it first. The class of break - a compat definition a stable
+    update suddenly duplicates - is worth checking for whenever the kernel
+    base moves within a series, not only across a major version.
+
+42. **A stable kernel update can expose an unaligned writeback bio at EOF -
+    and this one is still open.** `bch2_write()` requires `bio_sectors()` to
+    be a multiple of the filesystem block size. `__bch2_writepage()` builds
+    its bios from maximal runs of sectors whose state is *at least*
+    `SECTOR_dirty` (dirty, dirty-reserved, allocated), and at the end of a
+    file such a run can stop short of a block boundary: the extent in the
+    btree ends where `i_size` does, which is sector granularity, so the last
+    sector with data in it can be the last sector of a block nothing else
+    marks. Moving the kernel base to 6.18.66 (nixpkgs 26.11) made writeback
+    coalesce a folio that way, and the bcachefs suite's first fsx seed then
+    failed deterministically:
+
+    `bch2_write() misaligned write: bi_size 43520 block_size 4096`
+
+    a 53-sector run - two dirty blocks (16 sectors), then 37 allocated
+    sectors ending exactly at `i_size`, with the rest of that last block
+    unallocated because it is past EOF. The same test passes on 6.18.50: the
+    difference is writeback timing, not a code path, so this is a latent
+    bug that the update made reachable. Two attempted fixes, both wrong, are
+    worth recording because each is the obvious one:
+
+    - *Write only the blocks that contain dirty sectors, and leave a block
+      that is only allocated alone.* Allocated does not mean "already on
+      disk": a block that was written before is `SECTOR_allocated`, and a
+      later buffered write over it leaves the state allocated
+      (`folio_sector_dirty()` only moves `unallocated` to `dirty` and
+      `reserved` to `dirty_reserved`), so the run including it is the only
+      record that the page cache holds newer bytes. Trimming it makes the
+      `dirty server cache` test fail: after a buffered overwrite of a fully
+      allocated file the data service serves the pre-write extent, because
+      the writeback never wrote the block.
+    - *Round the run out to whole blocks and write the zeroed tail past
+      `i_size`.* Correct in content - `__bch2_writepage()` has zeroed that
+      part of the folio - but the padded sectors are not dirty and carry no
+      `replicas_reserved`, so the write is under-reserved by up to
+      `block_size` per file end. With the suite's 64-writer load arm that
+      turns into `fsync: No space left on device` on a nearly full
+      filesystem. Any fix here has to reserve and account for the padded
+      sectors (or make the tail sectors dirty and reserved before the
+      writeback reservation is taken), not just pad the bio.
+
+    So the kernel move is *not* clean against the bcachefs suite until this
+    is fixed, and the fix belongs in the writeback run builder with proper
+    reservation accounting. The btrfs backend is unaffected (that suite
+    passes).

@@ -3,15 +3,16 @@
 
   inputs = {
     # 6.18 LTS. The kernel patch is generated against this series; see
-    # nix/kernel.nix, which refuses to build on anything else.
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # nix/kernel.nix, which refuses to build on anything else. nixos-26.11's
+    # default kernel is still 6.18 (6.18.66).
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     # The backend: upstream bcachefs-tools at the commit our fork is based on.
     # nix/patches/bcachefs-tools.patch is the delta, regenerated with
     # dev/mkpatch-tools.sh - the module and the userspace tools are the same
     # source tree, which is why this is a source input rather than a package.
     bcachefs-tools = {
-      url = "github:koverstreet/bcachefs-tools?ref=v1.39.6";
+      url = "github:koverstreet/bcachefs-tools?ref=v1.39.7";
       flake = false;
     };
   };

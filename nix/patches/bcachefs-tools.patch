@@ -173,7 +173,7 @@ index ddff79484..000000000
 -- [doc/testing.md](doc/testing.md) — ktest usage
 -- [doc/x-macro-mechanism.md](doc/x-macro-mechanism.md) — importing C x-macros into Rust
 diff --git a/fs/Makefile b/fs/Makefile
-index b64bc8432..704b0828a 100644
+index 848f88004..613373338 100644
 --- a/fs/Makefile
 +++ b/fs/Makefile
 @@ -155,6 +155,7 @@ bcachefs-y		:=			\
@@ -185,10 +185,10 @@ index b64bc8432..704b0828a 100644
  	fs/acl.o				\
  	fs/check.o				\
 diff --git a/fs/alloc/foreground.c b/fs/alloc/foreground.c
-index e1a047993..e5a22bece 100644
+index 842398fdd..2137078a2 100644
 --- a/fs/alloc/foreground.c
 +++ b/fs/alloc/foreground.c
-@@ -1799,9 +1799,13 @@ retry:
+@@ -1890,9 +1890,13 @@ retry:
  		/*
  		 * Rebuilt from scratch: devs_may_alloc has been through
  		 * per-device clears and possibly a widened target - the cache
@@ -205,7 +205,7 @@ index e1a047993..e5a22bece 100644
  		darray_for_each(*req->devs_have, d)
  			__clear_bit(*d, req->devs_may_alloc.d);
 diff --git a/fs/alloc/foreground.h b/fs/alloc/foreground.h
-index 1a6f1607f..a1dce1021 100644
+index 81958ace5..5c0a662b5 100644
 --- a/fs/alloc/foreground.h
 +++ b/fs/alloc/foreground.h
 @@ -46,6 +46,13 @@ struct alloc_request {
@@ -222,7 +222,7 @@ index 1a6f1607f..a1dce1021 100644
  	bool			ec:1;
  	bool			new_stripe_alloc:1;
  	bool			will_retry_all_devices:1;
-@@ -420,6 +427,7 @@ static inline struct alloc_request *alloc_request_get(struct btree_trans *trans,
+@@ -438,6 +445,7 @@ static inline struct alloc_request *alloc_request_get(struct btree_trans *trans,
  	req->ec_replicas		= ec_replicas;
  	req->ec				= erasure_code;
  	req->target			= target;
@@ -230,25 +230,6 @@ index 1a6f1607f..a1dce1021 100644
  	req->watermark			= watermark;
  	req->flags			= flags;
  	req->devs_have			= devs_have;
-diff --git a/fs/btree/commit.c b/fs/btree/commit.c
-index 6c8b121d3..913daa694 100644
---- a/fs/btree/commit.c
-+++ b/fs/btree/commit.c
-@@ -1450,6 +1450,14 @@ int __bch2_trans_commit(struct btree_trans *trans, enum bch_trans_commit_flags f
- 			goto out_reset;
- 	}
- 
-+	/*
-+	 * Extents updates release open buckets, which is what the journal
-+	 * throttles on - they have to be elevated before we take a journal
-+	 * reservation, not just in the btree node alloc path.
-+	 */
-+	if (trans_commit_has_extents(trans))
-+		flags = btree_update_set_watermark_hipri(flags);
-+
- 	ret = bch2_trans_commit_run_triggers(trans);
- 	if (ret)
- 		goto out_reset;
 diff --git a/fs/data/extents_types.h b/fs/data/extents_types.h
 index 9e717a8eb..794f70c89 100644
 --- a/fs/data/extents_types.h
@@ -279,7 +260,7 @@ index 9e717a8eb..794f70c89 100644
  enum __bch_read_flags {
  #define x(n)	__BCH_READ_##n,
 diff --git a/fs/data/read.c b/fs/data/read.c
-index ff267da2e..30d04ff10 100644
+index b74750c82..2696e5e6b 100644
 --- a/fs/data/read.c
 +++ b/fs/data/read.c
 @@ -743,6 +743,21 @@ static void bch2_rbio_retry(struct work_struct *work)
@@ -304,7 +285,7 @@ index ff267da2e..30d04ff10 100644
  	flags &= ~BCH_READ_hard_require_read_device;
  
  	event_inc_trace(c, data_read_retry, buf,
-@@ -883,7 +898,8 @@ static int bch2_rbio_error(struct bch_read_bio *rbio, int ret)
+@@ -890,7 +905,8 @@ static int bch2_rbio_error(struct bch_read_bio *rbio, int ret)
  	bch2_rbio_parent(rbio)->saw_error = true;
  
  	if (!(rbio->flags & BCH_READ_in_retry)) {
@@ -314,7 +295,7 @@ index ff267da2e..30d04ff10 100644
  			bch2_rbio_punt(rbio, bch2_rbio_retry, RBIO_CONTEXT_UNBOUND, system_dfl_wq);
  		} else {
  			rbio = bch2_rbio_free(rbio);
-@@ -1018,7 +1034,14 @@ static int __bch2_read_endio_work(struct bch_read_bio *rbio)
+@@ -1026,7 +1042,14 @@ static int __bch2_read_endio_work(struct bch_read_bio *rbio)
  	if (unlikely(rbio->narrow_crcs) && csum_good)
  		bch2_rbio_narrow_crcs(rbio);
  
@@ -330,7 +311,7 @@ index ff267da2e..30d04ff10 100644
  		/* Adjust crc to point to subset of data we want: */
  		crc.offset     += rbio->offset_into_extent;
  		crc.live_size	= bvec_iter_sectors(rbio->bvec_iter);
-@@ -1603,17 +1626,14 @@ int __bch2_read_extent(struct btree_trans *trans,
+@@ -1611,17 +1634,14 @@ int __bch2_read_extent(struct btree_trans *trans,
  	}
  
  	bool narrow_crcs = !orig->data_update &&
@@ -350,7 +331,7 @@ index ff267da2e..30d04ff10 100644
  		/*
  		 * For data updates, iter.bi_size can be bigger than the key - it's just
  		 * the buffer size, we're not trying to read a specific amount of data
-@@ -1631,9 +1651,29 @@ int __bch2_read_extent(struct btree_trans *trans,
+@@ -1639,9 +1659,29 @@ int __bch2_read_extent(struct btree_trans *trans,
  
  		iter.bi_size = pick.crc.compressed_size << 9;
  		read_full = true;
@@ -382,10 +363,10 @@ index ff267da2e..30d04ff10 100644
  	if (likely(decode))
  		if (crc_is_compressed(pick.crc) ||
 diff --git a/fs/data/update.c b/fs/data/update.c
-index 6f079d191..a756100a7 100644
+index 5ddf7da8c..bdbbbfc5a 100644
 --- a/fs/data/update.c
 +++ b/fs/data/update.c
-@@ -1077,6 +1077,23 @@ static unsigned durability_available_on_target(struct bch_fs *c,
+@@ -1082,6 +1082,23 @@ static unsigned durability_available_on_target(struct bch_fs *c,
  	struct bch_devs_mask devs = target_rw_devs(c, data_type, target);
  	unsigned durability = 0;
  
@@ -410,10 +391,10 @@ index 6f079d191..a756100a7 100644
  	for_each_set_bit(i, devs.d, BCH_SB_MEMBERS_MAX) {
  		if (bch2_dev_list_has_dev(*devs_have, i))
 diff --git a/fs/data/write.c b/fs/data/write.c
-index 2b221c573..9d971355c 100644
+index 2695b5a3c..7c77439c9 100644
 --- a/fs/data/write.c
 +++ b/fs/data/write.c
-@@ -1573,11 +1573,19 @@ static void init_append_extent(struct bch_write_op *op,
+@@ -1584,11 +1584,19 @@ static void init_append_extent(struct bch_write_op *op,
  {
  	struct bch_fs *c = op->c;
  
@@ -435,7 +416,7 @@ index 2b221c573..9d971355c 100644
  	e->k.bversion	= version;
  
  	if (crc.csum_type ||
-@@ -1762,8 +1770,38 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
+@@ -1773,8 +1781,38 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
  
  	BUG_ON(bio_sectors(bio) != op->crc.compressed_size);
  
@@ -476,7 +457,7 @@ index 2b221c573..9d971355c 100644
  	    op->crc.uncompressed_size <= c->opts.encoded_extent_max >> 9 &&
  	    op->crc.compressed_size <= wp->sectors_free &&
  	    (bch2_csum_type_is_encryption(op->crc.csum_type) ==
-@@ -1814,6 +1852,20 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
+@@ -1825,6 +1863,20 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
  		return bch_err_throw(c, write_encoded_as_is);
  	}
  
@@ -497,7 +478,7 @@ index 2b221c573..9d971355c 100644
  	/*
  	 * If the data is compressed and we couldn't write the entire extent as
  	 * is, we have to decompress it:
-@@ -2546,8 +2598,18 @@ again:
+@@ -2557,8 +2609,18 @@ again:
  						  op->watermark,
  						  op->flags,
  						  !io_in_flight ? &op->cl : NULL);
@@ -517,7 +498,7 @@ index 2b221c573..9d971355c 100644
  			int ret2 = PTR_ERR_OR_ZERO(req) ?:
  			bch2_alloc_sectors_req(trans, req, op->write_point, &wp);
  
-@@ -2773,7 +2835,16 @@ CLOSURE_CALLBACK(bch2_write)
+@@ -2784,7 +2846,16 @@ CLOSURE_CALLBACK(bch2_write)
  	data_len = min_t(u64, bio->bi_iter.bi_size,
  			 op->new_i_size - (op->pos.offset << 9));
  
@@ -535,11 +516,11 @@ index 2b221c573..9d971355c 100644
  		bch2_write_data_inline(op, data_len);
  		return;
 diff --git a/fs/data/write_types.h b/fs/data/write_types.h
-index b0dc9839e..9e16cda0b 100644
+index 80563a04e..962376748 100644
 --- a/fs/data/write_types.h
 +++ b/fs/data/write_types.h
-@@ -28,7 +28,8 @@
- 	x(move)				\
+@@ -29,7 +29,8 @@
+ 	x(replicas_best_effort)		\
  	x(in_worker)			\
  	x(submitted)			\
 -	x(convert_unwritten)
@@ -548,7 +529,21 @@ index b0dc9839e..9e16cda0b 100644
  
  enum __bch_write_flags {
  #define x(f)	__BCH_WRITE_##f,
-@@ -129,6 +130,13 @@ struct bch_write_op {
+@@ -84,7 +85,12 @@ struct bch_write_op {
+ #endif
+ 
+ 	unsigned		written; /* sectors */
+-	u16			flags;
++	/*
++	 * 32 bits, not 16: BCH_WRITE_FLAGS() fills a u16 exactly (which is why
++	 * bch2_write_op_init() BUILD_BUG_ON()s on it) and BCH_WRITE_encoded_only
++	 * is the 17th flag.
++	 */
++	u32			flags;
+ 	s16			error; /* dio write path expects it to hold -ERESTARTSYS... */
+ 	u8			io_error;
+ 
+@@ -138,6 +144,13 @@ struct bch_write_op {
  	 *
  	 * So the three layers are: @opts is policy, @csum_type is intent, @crc
  	 * is fact. Anything that changes the buffer must update @crc with it.
@@ -564,10 +559,10 @@ index b0dc9839e..9e16cda0b 100644
  
 diff --git a/fs/encoded_extent.c b/fs/encoded_extent.c
 new file mode 100644
-index 000000000..e7a38d45a
+index 000000000..a0d876c22
 --- /dev/null
 +++ b/fs/encoded_extent.c
-@@ -0,0 +1,1286 @@
+@@ -0,0 +1,1292 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Encoded-extent serving for bcachefs.
@@ -1347,7 +1342,6 @@ index 000000000..e7a38d45a
 +	op->incompressible	= 0;
 +	op->target		= io_opts.foreground_target;
 +	op->nr_replicas		= io_opts.data_replicas;
-+	op->res.nr_replicas	= io_opts.data_replicas;
 +	/*
 +	 * Hash the write point by the inode, as the buffered write path does
 +	 * (writepoint_hashed(inode->ei_last_dirtied), fs/vfs/buffered.c), rather
@@ -1381,10 +1375,17 @@ index 000000000..e7a38d45a
 +					 req_offset + req_len);
 +	op->end_io		= bch2_encoded_write_end_io;
 +
-+	ret = bch2_disk_reservation_get(c, &op->res, padded_len >> 9,
++	ret = bch2_disk_reservation_add(c, &op->res, padded_len >> 9,
 +					io_opts.data_replicas, 0);
 +	if (ret)
 +		goto err;
++	/*
++	 * bch2_disk_reservation_add() may grant fewer replicas than were asked
++	 * for when write_degraded allows it; what was reserved is what may be
++	 * written, so the op writes at the count the reservation holds, as the
++	 * direct and buffered write paths do.
++	 */
++	op->nr_replicas		= op->res.nr_replicas;
 +
 +	closure_call(&op->cl, bch2_write, NULL, NULL);
 +	wait_for_completion(&w->done);
@@ -1855,52 +1856,39 @@ index 000000000..e7a38d45a
 +
 +#endif /* CONFIG_ENCODED_EXTENT_CODECS */
 diff --git a/fs/errcode.h b/fs/errcode.h
-index 2f3aada8d..b495bd67a 100644
+index 0fdc4f530..8a5797b76 100644
 --- a/fs/errcode.h
 +++ b/fs/errcode.h
-@@ -631,7 +631,15 @@
- 	x(BCH_ERR_ec_alloc_failed,	ec_alloc_failed_disk_label_too_big, 608)	\
- 	x(BCH_ERR_ec_alloc_failed,	ec_alloc_failed_stripe_alloc, 609)	\
- 	x(BCH_ERR_ec_alloc_failed,	ec_alloc_failed_no_usable_block, 610)	\
--	x(BCH_ERR_ec_alloc_failed,	ec_alloc_failed_no_ec_bucket, 611)
-+	x(BCH_ERR_ec_alloc_failed,	ec_alloc_failed_no_ec_bucket, 611)	\
-+	x(BCH_ERR_data_write,		data_write_encoded_not_whole_extent, 612) \
-+	x(EOPNOTSUPP,			encoded, 613)				\
-+	x(BCH_ERR_encoded,		encoded_no_extent, 614)			\
-+	x(BCH_ERR_encoded,		encoded_encrypted, 615)			\
-+	x(BCH_ERR_encoded,		encoded_reflink, 616)			\
-+	x(BCH_ERR_encoded,		encoded_bad_size, 617)			\
-+	x(BCH_ERR_encoded,		encoded_metadata_invalid, 618)		\
-+	x(BCH_ERR_encoded,		encoded_policy_mismatch, 619)
+@@ -643,7 +643,15 @@
+ 	x(EINVAL,			EINVAL_will_not_start, 620)		\
+ 	x(EROFS,			erofs_sb_never_started, 621)	\
+ 	x(ESHUTDOWN,			ioctl_fs_stopping, 622)			\
+-	x(ENOMEM,			ENOMEM_reconcile_stripes_pending, 623)
++	x(ENOMEM,			ENOMEM_reconcile_stripes_pending, 623)	\
++	x(BCH_ERR_data_write,		data_write_encoded_not_whole_extent, 624) \
++	x(EOPNOTSUPP,			encoded, 625)				\
++	x(BCH_ERR_encoded,		encoded_no_extent, 626)			\
++	x(BCH_ERR_encoded,		encoded_encrypted, 627)			\
++	x(BCH_ERR_encoded,		encoded_reflink, 628)			\
++	x(BCH_ERR_encoded,		encoded_bad_size, 629)			\
++	x(BCH_ERR_encoded,		encoded_metadata_invalid, 630)		\
++	x(BCH_ERR_encoded,		encoded_policy_mismatch, 631)
  
+ /*
+  * BCH_ERR_MAX is one past the highest errcode number, wherever that entry sits
+@@ -656,7 +664,6 @@ union bch_errcode_max {
+ 	BCH_ERRCODES()
+ #undef x
+ };
+-
  enum bch_errcode {
  	BCH_ERR_START		= 2048,
-diff --git a/fs/init/error.c b/fs/init/error.c
-index 88ab481d5..0ff0b6fc1 100644
---- a/fs/init/error.c
-+++ b/fs/init/error.c
-@@ -563,7 +563,15 @@ int __bch2_fsck_err(struct bch_fs *c,
- 	bool inconsistent = false, exiting = false;
- 	struct fsck_err_state *s =
- 		count_fsck_err_locked(c, err, buf.buf, &repeat, &print, &suppress);
--	if (repeat) {
-+	/*
-+	 * Replay the verdict we reached the first time - but only if we reached
-+	 * one. s->ret is written at the bottom of this function, which every
-+	 * goto err_unlock jumps over: a first occurrence that bailed out of
-+	 * do_fsck_ask_yn() leaves the state allocated with s->ret == 0. Zero is
-+	 * "not decided yet", not a verdict, so fall through and decide now -
-+	 * otherwise we'd return it and trip the BUG_ON(!ret) below.
-+	 */
-+	if (repeat && s->ret) {
- 		ret = s->ret;
- 		goto err_unlock;
- 	}
+ #define x(class, err, nr) BCH_ERR_##err = BCH_ERR_START + nr,
 diff --git a/fs/init/fs.c b/fs/init/fs.c
-index 6a4db5b3f..42ccdad8d 100644
+index 9ea5c3762..4de7e8d67 100644
 --- a/fs/init/fs.c
 +++ b/fs/init/fs.c
-@@ -1780,8 +1780,21 @@ struct bch_fs *bch2_fs_open(darray_const_str *devices,
+@@ -1804,8 +1804,21 @@ struct bch_fs *bch2_fs_open(darray_const_str *devices,
  
  /* Global interfaces/init */
  
@@ -1922,7 +1910,7 @@ index 6a4db5b3f..42ccdad8d 100644
  	bch2_debug_exit();
  	bch2_vfs_exit();
  	bch2_chardev_exit();
-@@ -1806,6 +1819,11 @@ static int __init bcachefs_init(void)
+@@ -1830,6 +1843,11 @@ static int __init bcachefs_init(void)
  	    bch2_debug_init())
  		goto err;
  
@@ -1935,10 +1923,10 @@ index 6a4db5b3f..42ccdad8d 100644
  err:
  	bcachefs_exit();
 diff --git a/fs/opts.h b/fs/opts.h
-index 3b2947d8a..0094a21ce 100644
+index d776d902a..d0c796478 100644
 --- a/fs/opts.h
 +++ b/fs/opts.h
-@@ -224,6 +224,13 @@ enum fsck_err_opts {
+@@ -225,6 +225,13 @@ enum fsck_err_opts {
  	  OPT_FN(bch2_opt_target),					\
  	  BCH_SB_PROMOTE_TARGET,	0,				\
  	  "(target)",	"Device or label to promote data to on read")	\
@@ -1953,10 +1941,10 @@ index 3b2947d8a..0094a21ce 100644
  	  OPT_FS|OPT_INODE|OPT_FORMAT|OPT_MOUNT_OLD|OPT_RUNTIME,	\
  	  OPT_BOOL(),							\
 diff --git a/fs/vfs/fs.c b/fs/vfs/fs.c
-index 285820d21..5f42adbaa 100644
+index da7e4028b..360a124b3 100644
 --- a/fs/vfs/fs.c
 +++ b/fs/vfs/fs.c
-@@ -2283,7 +2283,22 @@ err:
+@@ -2373,7 +2373,22 @@ err:
  	return ret;
  }
  
@@ -1979,3 +1967,24 @@ index 285820d21..5f42adbaa 100644
  	.encode_fh	= bch2_encode_fh,
  	.fh_to_dentry	= bch2_fh_to_dentry,
  	.fh_to_parent	= bch2_fh_to_parent,
+diff --git a/fs/vfs/fs.h b/fs/vfs/fs.h
+index a85ff92cc..4cc98048a 100644
+--- a/fs/vfs/fs.h
++++ b/fs/vfs/fs.h
+@@ -13,7 +13,15 @@
+ #include <linux/stat.h>
+ #include <linux/version.h>
+ 
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,19,0)
++/*
++ * The inode->i_state accessors went into mainline for 6.19 (upstream
++ * d8753f788ab4, "fs: provide accessors for ->i_state"), which is what this
++ * gate originally tested for.  Stable 6.18.66 backported them first
++ * (Stable-dep-of 8ee09f597763), so on 6.18.y the gate has to name the
++ * backport instead: anything below 6.18.66, 6.18.0 itself included, has no
++ * accessors, while 6.18.66+, 6.19+ and later kernels all do.
++ */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,66)
+ static inline unsigned inode_state_read(struct inode *inode)
+ {
+ 	return inode->i_state;

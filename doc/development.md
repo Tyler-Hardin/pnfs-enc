@@ -20,8 +20,8 @@ bcachefs-tools/          the backend checkout, branch `master` (own repo, ignore
 CHECKOUTS                the revisions the patches were generated against
 ```
 
-`linux/` is 6.18.50 plus the encoded-extent series on branch `pnfs`;
-`bcachefs-tools/` is upstream `v1.39.6` plus the backend series on `master`.
+`linux/` is 6.18.66 plus the encoded-extent series on branch `pnfs`;
+`bcachefs-tools/` is upstream `v1.39.7` plus the backend series on `master`.
 
 ## The patch is generated, the commits are the work
 
@@ -83,7 +83,7 @@ nix build .#checks.x86_64-linux.bcachefs-module-c -L    # the module, C-only (fa
 PROFILE=gce-local-nvme TEST=bcachefs.nix dev/run-nixos-test.sh
 ```
 
-`run-nixos-test.sh` builds a patched 6.18.50 kernel and runs a multi-node
+`run-nixos-test.sh` builds a patched 6.18.66 kernel and runs a multi-node
 `nixosTest` from `nix/tests/`. A nix derivation that has already been built is a
 no-op, so `PNFS_RERUN=1` forces a rerun. `WIP_KERNEL=<bzImage>` boots a kernel
 built by `kbuild.sh --image` instead of the nix one, for the edit/boot loop.
@@ -160,11 +160,15 @@ of them. `/dev/disk/by-id/virtio-corpus-test1` is how a test reads one.
   the exit code, or a failure hangs the run.
 - `rpcinfo` cannot probe the data service (deliberately not registered with
   rpcbind). Use `dsprobe`.
-- The runner uses the *registry* nixpkgs (26.05, kernel 6.18.50), not the flake
-  lock (26.11). 7.2.x nfsd needs `nfsdcld` in this environment or the first
-  `EXCHANGE_ID` blocks forever; 6.18 does not, which is why the base is 6.18.
+- The runner takes nixpkgs from the *flake lock* (`nixos-26.11`, kernel
+  6.18.66), not the flake registry, whose nixpkgs is whatever the machine was
+  built with (26.05, kernel 6.18.50, at the time of writing). The registry's
+  kernel is not the one the flake's `kernel.nix` packages, so a test built from
+  it would compile the patch against the wrong tree and test the wrong kernel.
+  7.2.x nfsd needs `nfsdcld` in this environment or the first `EXCHANGE_ID`
+  blocks forever; 6.18 does not, which is why the base is 6.18.
 - The release string of a hand-built kernel has to equal the module tree's
-  (`CONFIG_LOCALVERSION_AUTO` off, `LOCALVERSION=""`, plain `6.18.50`), and the
+  (`CONFIG_LOCALVERSION_AUTO` off, `LOCALVERSION=""`, plain `6.18.66`), and the
   Rust support needs `RUST_LIB_SRC` or `olddefconfig` quietly drops
   `CONFIG_RUST` and the bcachefs module fails to load. `kbuild.sh` sets both.
 - Artifacts cannot live inside the checkouts: git refuses to add a file in
@@ -178,8 +182,8 @@ of them. `/dev/disk/by-id/virtio-corpus-test1` is how a test reads one.
 ## A reasonable first hour
 
 1. Read [`design.md`](design.md), then [`security.md`](security.md).
-2. `git -C linux log --oneline v6.18.50..pnfs` and read the series; it is the
-   specification. Then `git -C bcachefs-tools log --oneline v1.39.6..master`.
+2. `git -C linux log --oneline v6.18.66..pnfs` and read the series; it is the
+   specification. Then `git -C bcachefs-tools log --oneline v1.39.7..master`.
 3. Run one suite to confirm the environment: `dev/run-nixos-test.sh` (first
    build 6-10 minutes, then minutes).
 4. For the data service, read `fs/nfsd/encoded_ds.c`'s `encoded_ds_authenticate`

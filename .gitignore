@@ -18,3 +18,7 @@
 /bench-*.log
 /bench-*-summary.txt
 /btrfs-control.log
+
+# nix's own binary-cache and eval-cache sqlite files, when a local cache
+# directory is in play; a build artifact, not this repository's to track.
+/.nix-cache/

@@ -10,11 +10,13 @@
 # hourglass the VMs actually have. doc/development.md has what each profile is and
 # what the emulation can express.
 #
-# The kernel is 6.18 LTS (6.18.50), the base the feature and the patch are built
-# against; the 7.2 variant went stale and was dropped. nixpkgs comes from the
-# flake registry (26.05, 6.18.50) rather than the bcachefs-tools lock (26.11,
-# 7.1.1). The tests live in nix/tests/ and are read from there, so this passes an
-# impure expression. Extra arguments go to nix build.
+# The kernel is 6.18 LTS (6.18.66 from nixpkgs 26.11), the base the feature and
+# the patch are built against. nixpkgs comes from this repository's flake lock
+# (nixos-26.11, kernel 6.18.66) rather than the flake registry, whose nixpkgs is
+# whatever the machine was built with (26.05, kernel 6.18.50, at the time of
+# writing) - a test built from the registry's kernel would not be the kernel the
+# flake packages. The tests live in nix/tests/ and are read from there, so this
+# passes an impure expression. Extra arguments go to nix build.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -86,7 +88,15 @@ fi
 
 expr='
 let
-  pkgs = import (builtins.getFlake "nixpkgs") { system = "x86_64-linux"; };
+  # nixpkgs from the repo flake lock, not the registry: the test has to
+  # build the same kernel the flake packages do. The lock narHash pins the
+  # tarball, so this is reproducible and offline once fetched.
+  lock = builtins.fromJSON (builtins.readFile '"$root"'/flake.lock);
+  np = lock.nodes.nixpkgs.locked;
+  pkgs = import (builtins.fetchTarball {
+    url = "https://github.com/NixOS/nixpkgs/archive/${np.rev}.tar.gz";
+    sha256 = np.narHash;
+  }) { system = "x86_64-linux"; };
   test = import '"$root/nix/tests/$test_file"' {
     inherit pkgs;
     lib = pkgs.lib;

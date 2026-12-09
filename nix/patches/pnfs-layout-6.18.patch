@@ -517,10 +517,10 @@ index 230d9326b..6642e488c 100644
  	.fh_to_dentry	= btrfs_fh_to_dentry,
  	.fh_to_parent	= btrfs_fh_to_parent,
 diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
-index b702f625c..3a85036ee 100644
+index 84305ed0d..74596702f 100644
 --- a/fs/btrfs/ioctl.c
 +++ b/fs/btrfs/ioctl.c
-@@ -4410,24 +4410,17 @@ static int btrfs_ioctl_encoded_read(struct file *file, void __user *argp,
+@@ -4411,24 +4411,17 @@ static int btrfs_ioctl_encoded_read(struct file *file, void __user *argp,
  	size_t copy_end_kernel = offsetofend(struct btrfs_ioctl_encoded_io_args,
  					     flags);
  	size_t copy_end;
@@ -546,7 +546,7 @@ index b702f625c..3a85036ee 100644
  		ret = -ENOTTY;
  		goto out_acct;
  	}
-@@ -4469,42 +4462,10 @@ static int btrfs_ioctl_encoded_read(struct file *file, void __user *argp,
+@@ -4470,42 +4463,10 @@ static int btrfs_ioctl_encoded_read(struct file *file, void __user *argp,
  		ret = 0;
  		goto out_iov;
  	}
@@ -590,7 +590,7 @@ index b702f625c..3a85036ee 100644
  		if (copy_to_user(argp + copy_end,
  				 (char *)&args + copy_end_kernel,
  				 sizeof(args) - copy_end_kernel))
-@@ -4527,8 +4488,6 @@ static int btrfs_ioctl_encoded_write(struct file *file, void __user *argp, bool
+@@ -4528,8 +4489,6 @@ static int btrfs_ioctl_encoded_write(struct file *file, void __user *argp, bool
  	struct iovec iovstack[UIO_FASTIOV];
  	struct iovec *iov = iovstack;
  	struct iov_iter iter;
@@ -599,7 +599,7 @@ index b702f625c..3a85036ee 100644
  	ssize_t ret;
  
  	if (!capable(CAP_SYS_ADMIN)) {
-@@ -4599,24 +4558,9 @@ static int btrfs_ioctl_encoded_write(struct file *file, void __user *argp, bool
+@@ -4600,24 +4559,9 @@ static int btrfs_ioctl_encoded_write(struct file *file, void __user *argp, bool
  		ret = 0;
  		goto out_iov;
  	}
@@ -626,10 +626,10 @@ index b702f625c..3a85036ee 100644
  	kfree(iov);
  out_acct:
 diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c
-index 157d55134..755780092 100644
+index 61a0575fd..1282488b5 100644
 --- a/fs/btrfs/super.c
 +++ b/fs/btrfs/super.c
-@@ -2589,6 +2589,9 @@ static const struct init_sequence mod_init_seq[] = {
+@@ -2591,6 +2591,9 @@ static const struct init_sequence mod_init_seq[] = {
  	}, {
  		.init_func = btrfs_print_mod_info,
  		.exit_func = NULL,
@@ -640,7 +640,7 @@ index 157d55134..755780092 100644
  		.init_func = btrfs_run_sanity_tests,
  		.exit_func = NULL,
 diff --git a/fs/btrfs/zstd.c b/fs/btrfs/zstd.c
-index c9cddcfa3..27cbed31a 100644
+index ced640642..dc4a94f0b 100644
 --- a/fs/btrfs/zstd.c
 +++ b/fs/btrfs/zstd.c
 @@ -23,8 +23,6 @@
@@ -4774,10 +4774,10 @@ index 000000000..c93090939
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("pNFS layout driver for bcachefs encoded extents");
 diff --git a/fs/nfs/internal.h b/fs/nfs/internal.h
-index ea239a7e5..e203dc6c3 100644
+index b31824b15..b9a260d64 100644
 --- a/fs/nfs/internal.h
 +++ b/fs/nfs/internal.h
-@@ -482,6 +482,8 @@ extern int nfs_local_commit(struct nfsd_file *,
+@@ -485,6 +485,8 @@ extern int nfs_local_commit(struct nfsd_file *,
  			    struct nfs_commit_data *,
  			    const struct rpc_call_ops *, int);
  extern bool nfs_server_is_local(const struct nfs_client *clp);
@@ -4786,7 +4786,7 @@ index ea239a7e5..e203dc6c3 100644
  
  #else /* CONFIG_NFS_LOCALIO */
  static inline void nfs_local_probe(struct nfs_client *clp) {}
-@@ -510,6 +512,11 @@ static inline bool nfs_server_is_local(const struct nfs_client *clp)
+@@ -513,6 +515,11 @@ static inline bool nfs_server_is_local(const struct nfs_client *clp)
  {
  	return false;
  }
@@ -4799,10 +4799,10 @@ index ea239a7e5..e203dc6c3 100644
  
  /* super.c */
 diff --git a/fs/nfs/localio.c b/fs/nfs/localio.c
-index 358d686d2..480abb4cb 100644
+index f4bd5922e..7ea2585d6 100644
 --- a/fs/nfs/localio.c
 +++ b/fs/nfs/localio.c
-@@ -749,7 +749,18 @@ nfs_reset_boot_verifier(struct inode *inode)
+@@ -760,7 +760,18 @@ nfs_reset_boot_verifier(struct inode *inode)
  	write_sequnlock(&clp->cl_boot_lock);
  }
  
@@ -4822,7 +4822,7 @@ index 358d686d2..480abb4cb 100644
  nfs_set_local_verifier(struct inode *inode,
  		struct nfs_writeverf *verf,
  		enum nfs3_stable_how how)
-@@ -757,6 +768,7 @@ nfs_set_local_verifier(struct inode *inode,
+@@ -768,6 +779,7 @@ nfs_set_local_verifier(struct inode *inode,
  	nfs_copy_boot_verifier(&verf->verifier, inode);
  	verf->committed = how;
  }
@@ -4830,11 +4830,33 @@ index 358d686d2..480abb4cb 100644
  
  /* Factored out from fs/nfsd/vfs.h:fh_getattr() */
  static int __vfs_getattr(const struct path *p, struct kstat *stat, int version)
+diff --git a/fs/nfs/pnfs.c b/fs/nfs/pnfs.c
+index e389fb515..eef23c06b 100644
+--- a/fs/nfs/pnfs.c
++++ b/fs/nfs/pnfs.c
+@@ -3021,6 +3021,17 @@ static void pnfs_ld_handle_write_error(struct nfs_pgio_header *hdr)
+ 	}
+ 	if (!test_and_set_bit(NFS_IOHDR_REDO, &hdr->flags))
+ 		hdr->task.tk_status = pnfs_write_done_resend_to_mds(hdr);
++	else
++		/*
++		 * The resend did not happen and rpc_release() below releases the
++		 * header with its pages never written. Nothing else reports this,
++		 * so a layout driver whose write fails twice on one header loses
++		 * the range in silence.
++		 */
++		pr_warn_ratelimited("pnfs: write error %d with REDO already set; range %llu+%u released unwritten\n",
++				    hdr->pnfs_error,
++				    (unsigned long long)hdr->args.offset,
++				    hdr->args.count);
+ }
+ 
+ /*
 diff --git a/fs/nfs/pnfs.h b/fs/nfs/pnfs.h
-index 3db8f13d8..76716e214 100644
+index 9d612bed7..5a321c2ef 100644
 --- a/fs/nfs/pnfs.h
 +++ b/fs/nfs/pnfs.h
-@@ -178,6 +178,40 @@ struct pnfs_layoutdriver_type {
+@@ -179,6 +179,40 @@ struct pnfs_layoutdriver_type {
  	int (*prepare_layoutstats) (struct nfs42_layoutstat_args *args);
  
  	void (*cancel_io)(struct pnfs_layout_segment *lseg);
@@ -4875,7 +4897,7 @@ index 3db8f13d8..76716e214 100644
  };
  
  struct pnfs_commit_ops {
-@@ -529,7 +563,8 @@ pnfs_mark_request_commit(struct nfs_page *req, struct pnfs_layout_segment *lseg,
+@@ -531,7 +565,8 @@ pnfs_mark_request_commit(struct nfs_page *req, struct pnfs_layout_segment *lseg,
  {
  	struct pnfs_ds_commit_info *fl_cinfo = cinfo->ds;
  
@@ -4885,7 +4907,7 @@ index 3db8f13d8..76716e214 100644
  		return false;
  	fl_cinfo->ops->mark_request_commit(req, lseg, cinfo, ds_commit_idx);
  	return true;
-@@ -592,6 +627,31 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
+@@ -594,6 +629,31 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
  	return NFS_SERVER(inode)->pnfs_curr_ld->sync(inode, datasync);
  }
  
@@ -4917,7 +4939,7 @@ index 3db8f13d8..76716e214 100644
  static inline bool
  pnfs_layoutcommit_outstanding(struct inode *inode)
  {
-@@ -766,6 +826,17 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
+@@ -768,6 +828,17 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
  	return 0;
  }
  
@@ -6435,7 +6457,7 @@ index 000000000..ffb01796f
 +	encoded_ds_debugfs = NULL;
 +}
 diff --git a/fs/nfsd/nfs4layouts.c b/fs/nfsd/nfs4layouts.c
-index 2121ef26e..ae9dd60d1 100644
+index 8ec980c69..e3284e0c2 100644
 --- a/fs/nfsd/nfs4layouts.c
 +++ b/fs/nfsd/nfs4layouts.c
 @@ -8,6 +8,7 @@
@@ -6456,20 +6478,10 @@ index 2121ef26e..ae9dd60d1 100644
  };
  
  /* pNFS device ID to export fsid mapping */
-@@ -125,7 +129,8 @@ nfsd4_set_deviceid(struct nfsd4_deviceid *id, const struct svc_fh *fhp,
- 
- void nfsd4_setup_layout_type(struct svc_export *exp)
- {
--#if defined(CONFIG_NFSD_BLOCKLAYOUT) || defined(CONFIG_NFSD_SCSILAYOUT)
-+#if defined(CONFIG_NFSD_BLOCKLAYOUT) || defined(CONFIG_NFSD_SCSILAYOUT) || \
-+	defined(CONFIG_NFSD_BCACHEFS_LAYOUT)
- 	struct super_block *sb = exp->ex_path.mnt->mnt_sb;
- #endif
- 
-@@ -149,6 +154,15 @@ void nfsd4_setup_layout_type(struct svc_export *exp)
- 	    sb->s_bdev->bd_disk->fops->get_unique_id)
+@@ -138,6 +142,15 @@ void nfsd4_setup_layout_type(struct svc_export *exp)
+ 	if (IS_ENABLED(CONFIG_NFSD_SCSILAYOUT) &&
+ 	    (block_supported & EXPFS_BLOCK_OUT_OF_BAND_ID))
  		exp->ex_layout_types |= 1 << LAYOUT_SCSI;
- #endif
 +#ifdef CONFIG_NFSD_BCACHEFS_LAYOUT
 +	/*
 +	 * Only offer the encoded layout type for a filesystem that can
@@ -6482,7 +6494,7 @@ index 2121ef26e..ae9dd60d1 100644
  }
  
  void nfsd4_close_layout(struct nfs4_layout_stateid *ls)
-@@ -790,6 +804,13 @@ nfsd4_init_pnfs(void)
+@@ -779,6 +792,13 @@ nfsd4_init_pnfs(void)
  		kmem_cache_destroy(nfs4_layout_cache);
  		return -ENOMEM;
  	}
@@ -6496,7 +6508,7 @@ index 2121ef26e..ae9dd60d1 100644
  	return 0;
  }
  
-@@ -798,6 +819,10 @@ nfsd4_exit_pnfs(void)
+@@ -787,6 +807,10 @@ nfsd4_exit_pnfs(void)
  {
  	int i;
  
@@ -7248,10 +7260,10 @@ index 000000000..8be9aa843
 +
 +#endif /* _LINUX_ENCODED_EXTENT_DS_H */
 diff --git a/include/linux/exportfs.h b/include/linux/exportfs.h
-index f0cf2714e..83bb935a6 100644
+index dfeadad43..d4f808052 100644
 --- a/include/linux/exportfs.h
 +++ b/include/linux/exportfs.h
-@@ -257,7 +257,17 @@ struct handle_to_path_ctx {
+@@ -263,7 +263,17 @@ struct handle_to_path_ctx {
   *    get_name is not (which is possibly inconsistent)
   */
  
@@ -7270,10 +7282,10 @@ index f0cf2714e..83bb935a6 100644
  			struct inode *parent);
  	struct dentry * (*fh_to_dentry)(struct super_block *sb, struct fid *fid,
 diff --git a/include/linux/nfs4.h b/include/linux/nfs4.h
-index e947af6a3..b5556ac1c 100644
+index 7c5ab7ae7..2a4c16aa3 100644
 --- a/include/linux/nfs4.h
 +++ b/include/linux/nfs4.h
-@@ -727,6 +727,7 @@ enum pnfs_layouttype {
+@@ -733,6 +733,7 @@ enum pnfs_layouttype {
  	LAYOUT_BLOCK_VOLUME = 3,
  	LAYOUT_FLEX_FILES = 4,
  	LAYOUT_SCSI = 5,

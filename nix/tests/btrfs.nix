@@ -4,7 +4,7 @@
 # PROFILE picks the link and the disk from nix/tests/profiles.nix; the default,
 # `lan`, is the test bed as it is (doc/development.md).
 #
-# What it builds: the 6.18 LTS kernel (6.18.50) with the encoded-extent layout
+# What it builds: the 6.18 LTS kernel (6.18.66) with the encoded-extent layout
 # patch applied and only that layout type compiled in. The other pNFS layout
 # types are off so the client has exactly one to choose from, which is what lets
 # the test say "the client negotiated our layout type" at all. btrfs is built in

@@ -11,7 +11,7 @@ out=$root/nix/patches/bcachefs-tools.patch
 # The base is the upstream revision the flake pins.  Find it from the
 # upstream branch, not from this branch's depth, so regenerating still
 # works after the series is squashed.
-base=${BASE:-$(git -C "$root/bcachefs-tools" describe --tags --abbrev=0 --match 'v*' origin/master 2>/dev/null || echo v1.39.6)}
+base=${BASE:-$(git -C "$root/bcachefs-tools" describe --tags --abbrev=0 --match 'v*' origin/master 2>/dev/null || echo v1.39.7)}
 
 tmp=$(mktemp)
 git -C "$root/bcachefs-tools" diff "$base" > "$tmp"

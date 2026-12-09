@@ -1,7 +1,7 @@
 # The kernel this feature is: 6.18 LTS with the encoded-extent layout patch and
 # the options it needs, server and client both on.
 #
-# The patch is generated against 6.18.50 (`dev/mkpatch.sh`), and it applies to
+# The patch is generated against 6.18.66 (`dev/mkpatch.sh`), and it applies to
 # the 6.18 series, which is what the check below allows. A kernel minor or major
 # bump needs the patch regenerated and the check raised with it - that is the
 # one piece of version coupling this feature has.

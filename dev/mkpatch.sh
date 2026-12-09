@@ -20,8 +20,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 spike=${SPIKE:-$root/linux}
 out=${OUT:-$root/nix/patches/pnfs-layout-6.18.patch}
-pristine=${PRISTINE:-/home/tyler/.cache/pnfs-6.18.50/linux-6.18.50}
-tarball=${TARBALL:-/nix/store/izkbpb5ssbss6bl5s40fbzsahnlf3b7j-linux-6.18.50.tar.xz}
+pristine=${PRISTINE:-/home/tyler/.cache/pnfs-6.18.66/linux-6.18.66}
+tarball=${TARBALL:-/nix/store/vvz53vgsqp4i8xq3bmvv1xbnz672cnc2-linux-6.18.66.tar.xz}
 
 # --check: generate as usual, but compare against the patch on disk instead of
 # replacing it, so a caller can tell whether the test would build the checkout's
@@ -50,6 +50,7 @@ files=(
 	fs/nfs/Kconfig
 	fs/nfs/internal.h
 	fs/nfs/localio.c
+	fs/nfs/pnfs.c
 	fs/nfs/pnfs.h
 	fs/nfs/read.c
 	fs/nfs/bcachefs_layout.c
