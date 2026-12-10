@@ -30,6 +30,12 @@
 #                 is a from-source rebuild with a different compiler. It roughly
 #                 doubles memory use, slows the machine a lot, and is mutually
 #                 exclusive with KASAN, KCSAN and PREEMPT_RT. Debug only.
+#   lockdep       a GCC build with the lock validator (PROVE_LOCKING), atomic-
+#                 sleep and hung-task detection, for the `encoded-lockdep` check:
+#                 a lock-order or recursion bug in the client is a splat in dmesg
+#                 here and a rare deadlock anywhere else (doc/gotchas.md 53). It
+#                 is slower and bigger than the shipped kernel, and the one
+#                 suite that boots it asserts nothing about speed. Debug only.
 #
 # The compiler cache (dev/ccache.nix) is opt-in through PNFS_CCACHE and is part
 # of the one definition: unset - the default, and what flake evaluation sees -
@@ -42,7 +48,7 @@ let
 
   ccache = import ../dev/ccache.nix { inherit pkgs lib; };
 
-  mkKernel = { btrfsBuiltin ? false, kmsan ? false }:
+  mkKernel = { btrfsBuiltin ? false, kmsan ? false, lockdep ? false }:
     let
       kmsanConfig = lib.optionalAttrs kmsan {
         KMSAN = lib.kernel.yes;
@@ -61,6 +67,33 @@ let
         # instruments it ("unknown CFA base reg 0"), and the bed never runs it.
         DRM_VMWGFX = lib.mkForce lib.kernel.no;
       };
+
+      # The validator and the checks that turn a latent bug into a report. Every
+      # option is one nixpkgs' common config does not already force on, so the
+      # default kernel is untouched (kernel-identity compares it with what ships).
+      lockdepConfig = lib.optionalAttrs lockdep (with lib.kernel; {
+        DEBUG_KERNEL = yes;
+        PROVE_LOCKING = yes;
+        LOCKDEP = yes;
+        DEBUG_ATOMIC_SLEEP = yes;
+        DEBUG_MUTEXES = yes;
+        DEBUG_RWSEMS = yes;
+        DEBUG_SPINLOCK = yes;
+        PROVE_RCU = yes;
+        DETECT_HUNG_TASK = yes;
+        DEFAULT_HUNG_TASK_TIMEOUT = freeform "60";
+        # The validator's tables are sized for a small kernel; the layout, nfsd
+        # and bcachefs together overflow the defaults, and lockdep then switches
+        # itself off ("BUG: MAX_LOCKDEP_ENTRIES too low") - a silent loss of
+        # coverage the test greps for.
+        LOCKDEP_BITS = freeform "18";
+        LOCKDEP_CHAINS_BITS = freeform "19";
+        LOCKDEP_STACK_TRACE_BITS = freeform "21";
+        LOCKDEP_STACK_TRACE_HASH_BITS = freeform "15";
+        LOCKDEP_CIRCULAR_QUEUE_BITS = freeform "13";
+        # -Werror turns a debug option's frame-size warnings into build failures.
+        WERROR = lib.mkForce no;
+      });
 
       patched = pkgs.linuxPackages.kernel.override (ccache.override // {
         kernelPatches = [
@@ -111,7 +144,7 @@ let
           # TLS (xprtsec=) needs nothing here: nixpkgs sets TLS=m, and
           # NET_HANDSHAKE (net/Kconfig) is `default y` whenever SUNRPC is on.
           # That is how the encoded-tls suite boots this kernel unchanged.
-        } // kmsanConfig;
+        } // kmsanConfig // lockdepConfig;
       } // lib.optionalAttrs kmsan {
         # nixpkgs' shared kernel config still lists options only GCC accepts,
         # and KMSAN turns off several hand-written assembly crypto drivers; the

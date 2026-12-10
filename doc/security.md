@@ -74,6 +74,55 @@ range it could have written directly by writing past the end. The service never
 decodes a peer's frame to check, which is the point of the path. The reference
 client always zero-fills.
 
+[VERIFIED, and asserted by `encoded-move` (`zero-fill-trust`) so the sentence cannot
+drift: a forged tail whose frame is all Z's, for a request of 1000 bytes, is stored
+(status 0); after a truncate up of the file, the Z's between byte 1000 of the block and
+the block's end are in the file, where the filesystem's own invariant says there are
+zeros, and the blocks after it are a hole.] What a lying peer can therefore do is make
+non-zero bytes appear past the end of *its own file* after a truncate up or an extend,
+in the last block it wrote; a reader of that file - another client, a local process - sees
+them. Nothing outside the file is touched. If that matters - a file the peer writes and
+somebody else extends and trusts - do not export it with `pnfs`, or treat the zeros past
+the end of a file as the writer's word, as they are.
+
+## What a reader of a file can get out of the payload
+
+**The data service serves a stored frame whole, so a peer that may read a file can
+decode bytes of it that the file no longer holds.** A READ answers with the
+descriptor of the live range (where it is in the file, and where it starts inside the
+frame) and with the stored payload exactly as it is on the device. A key's frame is
+immutable: when a later write replaces the middle of an extent, or a truncate cuts
+its end, the filesystem trims the *key* and leaves the frame alone, and the old
+bytes stay in the frame until the frame is rewritten (by a move, or by overwriting
+the whole of it). The peer decodes the frame - that is what it is for - and nothing
+stops it taking the bytes outside the live range. So a block that was overwritten
+("redacted") with new contents, and data cut off by a truncate, can be recovered
+from the payload by anyone who can read the file. `encoded-move` asserts exactly this
+(`held-frame`), so the document and the service cannot drift apart. [VERIFIED by that
+test on bcachefs. The btrfs backend sends its stored extent whole in the same way
+(`btrfs_encoded_read()` hands back `disk_num_bytes`); that is from the code, not tested.]
+
+This is a property of the design, not a bug that has a cheap fix: the service does not
+decode (that is the point of the path), and a compressed frame cannot be trimmed
+without being decompressed and compressed again. The decision is to keep serving at
+full speed and say so. It is also not a new exposure in the usual sense: the peer
+could read the file when it held those bytes, and a peer that reads a file over NFS at
+all is trusted with what the file held; what changes is the window. To avoid it for
+data that must not be recoverable after it is replaced or cut:
+
+- rewrite the range so the frame is replaced: a write that covers the whole extent the
+  overwritten block sat in, or a copy of the file, makes a new frame. A mover
+  (`bcachefs device evacuate`, or a compression change that makes reconcile rewrite
+  keys) should do the same for a key that has been trimmed, because the as-is rule
+  (`bch2_write_prep_encoded_data()`) only copies a frame whose whole plaintext is live
+  and otherwise decodes and encodes again - [SUSPECTED: from reading that code, not
+  exercised; the test after a move cannot look, since a recompressed key's codec is not
+  one the service hands out]; or
+- do not export that data with `pnfs`. A mount without the layout is served by the MDS,
+  which sends only the file's current bytes.
+
+The write rule's zero-fill has the same shape in the other direction (above).
+
 ## What the filesystem half guarantees
 
 Every write goes through the backend's own allocation, checksum and validation;
@@ -90,6 +139,13 @@ The suites send forged and out-of-policy requests, with a positive control:
   EACCES;
 - an AUTH_NULL request against a `sec=sys` export is refused with WRONGSEC
   (10016).
+
+- a WRITE or a READ for a filesystem that is not served (`unit_max()` 0: a unit ceiling no bio
+  can read, or blocks smaller than a page) is refused with EINVAL, a unit longer than the
+  ceiling with ENODATA; a write the filesystem's own read path could not read back used to be
+  stored and then took the server's kernel down on the next read of the file (`encoded-limits`);
+- two WRITEs into one block at once are serialised (`encoded-move`: the loser is refused or
+  overwrites, never replaced by zeros while reporting success).
 
 The control is the handle exactly as handed out, which is served.
 

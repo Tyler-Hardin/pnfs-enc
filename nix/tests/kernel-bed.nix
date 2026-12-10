@@ -7,16 +7,18 @@
 # definition that packages.kernel ships, so the suites that share it share the
 # *derivation* with the artifact. Changing the kernel config there changes every
 # suite's kernel.
-{ pkgs, lib, src, kmsan ? false }:
+{ pkgs, lib, src, kmsan ? false, lockdep ? false }:
 
 let
   # The kernel is nix/kernel.nix's, not a copy: the default variant is the very
   # derivation packages.kernel ships, so these suites test the artifact. Only
   # the bcachefs-kmsan check passes `kmsan` (a Clang debug rebuild, see
   # kernel.nix); the `kernel-identity` flake check fails if the default drifts.
+  # The encoded-lockdep check is the other: the same kernel with the lock
+  # validator on (`lockdep`), the module rebuilt against it.
   # btrfs stays a module here (the default), so both backends' codec providers
   # are loaded on demand, one export of each.
-  shipped = (import ../kernel.nix { inherit pkgs; }).mkKernel { inherit kmsan; };
+  shipped = (import ../kernel.nix { inherit pkgs; }).mkKernel { inherit kmsan lockdep; };
   patchedKernel = shipped.kernel;
 
   inherit (shipped) linuxPackages;

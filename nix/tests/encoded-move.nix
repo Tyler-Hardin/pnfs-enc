@@ -32,6 +32,21 @@
 # A shape that fails does not stop the others; the failures are collected and
 # asserted at the end, so a run against a broken module says which shapes broke.
 #
+# Two writers whose requests end inside the SAME block are raced (dsrace, forged
+# requests from two connections, a hundred files): the key each makes reaches to the
+# block's end with zeros, so the one that lands last would replace the other's bytes
+# with zeros unless the service serialises them. That is the exclusive i_rwsem a
+# request ending mid-block takes (bch2_encoded_extent_write()); with no lock, or with
+# the shared one every other request takes, the loser's data is replaced by zeros
+# while both writers are told they succeeded.
+#
+# Two properties that are documented rather than fixed (doc/security.md) are asserted
+# as documented, so that the document and the service cannot drift apart: the data
+# service sends a stored frame whole, so a reader of the file can decode from it the
+# bytes that a later overwrite or truncate took out of the file; and a peer that
+# lies about the zeros past the end of a request makes its own bytes appear in its
+# own file when the file is later extended.
+#
 # It then keeps what this file was always for: every key is recompressed (the tail
 # key too: it is whole blocks now, so it can be decoded and written back, and it
 # used to be the one reconcile could not touch), the pending work drains, the
@@ -60,13 +75,30 @@ let
     '';
   };
 
+  # The forger that can also send a READ and keep the payload (see fixtures/dsforge.c).
+  dsforge = import ./fixtures/dsforge.nix { inherit pkgs; };
+
+  # Two WRITEs to one file at the same moment, many files (see dsrace.c).
+  dsrace = pkgs.stdenv.mkDerivation {
+    name = "dsrace";
+    dontUnpack = true;
+    buildPhase = ''
+      $CC -O2 -Wall -pthread -o dsrace ${../dsrace.c} \
+        -I${pkgs.libtirpc.dev}/include/tirpc \
+        -L${pkgs.libtirpc}/lib -Wl,-rpath,${pkgs.libtirpc}/lib -ltirpc
+    '';
+    installPhase = ''
+      install -Dm755 dsrace $out/bin/dsrace
+    '';
+  };
+
   common = { ... }: {
     imports = [ ./emulation.nix ];
 
     boot.kernelPackages = linuxPackages;
     boot.extraModulePackages = [ bcachefsModule ];
 
-    environment.systemPackages = [ pkgs.nfs-utils bcachefsTools dswrite pkgs.zstd ];
+    environment.systemPackages = [ pkgs.nfs-utils bcachefsTools dswrite dsrace dsforge pkgs.zstd ];
     networking.firewall.enable = false;
 
     virtualisation.cores = 4;
@@ -557,6 +589,155 @@ pkgs.testers.nixosTest {
     model[f].extend(b"E" * 1000)
     client.succeed("touch /tmp/fgo; sleep 2")
     check_file("forged", f)
+
+    # --- two writers into one block, at once ---------------------------------------
+    # X writes 1000 bytes and Y writes 2904, both starting at the second block of a
+    # one-block file, so each ends inside that block and each makes a whole-block key
+    # holding its bytes and zeros. Whichever the service takes second must leave a
+    # correct file: after Y the file is 7000 bytes of a's and Y's; after X then Y the
+    # same, because Y's request covers X's. X after Y is a request that ends inside the
+    # block short of the end of the file, which the service refuses (-ENODATA). So in
+    # every serialisation Y is stored, X is stored or refused, and the bytes are
+    # always the a's and then Y. Without the exclusion both pass the tail check against
+    # the file as it was (4096 bytes), both are stored, and when X is stored last the
+    # file is 7000 bytes with X's 1000 and then zeros - Y's bytes gone, and both writers
+    # told they succeeded.
+    RACE_N = 100
+    RACE_DIR = "race"
+    server.succeed("sysctl -qw fs.leases-enable=0")
+
+    def race_payload(path, nbytes, ch):
+        """A zstd frame, in bcachefs's framing, of one block: nbytes of ch, then zeros."""
+        client.succeed("(head -c %d /dev/zero | tr '\\000' '%s'; head -c %d /dev/zero) > /tmp/rplain && "
+                       "zstd -q -f -c /tmp/rplain > /tmp/rframe" % (nbytes, ch, B - nbytes))
+        n = int(client.succeed("stat -c %s /tmp/rframe").strip())
+        prefix = "".join("\\x%02x" % c for c in struct.pack("<I", n))
+        client.succeed("(printf '%s'; cat /tmp/rframe) > %s" % (prefix, path))
+
+    race_script = (
+        "rm -f /tmp/fhs; mkdir -p CM/RACE_DIR; "
+        "for i in $(seq 0 RACE_LAST); do n=$(printf %03d $i); "
+        "head -c 4096 /dev/zero | tr '\\000' a | "
+        "dd of=CM/RACE_DIR/r$n bs=4096 conv=fsync status=none; "
+        "grep '^fh ' /sys/kernel/debug/pnfs_bcachefs/layout_fh | cut -d' ' -f2 >> /tmp/fhs; done"
+    ).replace("CM", CM).replace("RACE_DIR", RACE_DIR).replace("RACE_LAST", str(RACE_N - 1))
+    client.succeed(race_script)
+    nfh = int(client.succeed("wc -l < /tmp/fhs").strip())
+    assert nfh == RACE_N, "%d handles for %d files" % (nfh, RACE_N)
+    race_payload("/tmp/px", 1000, "X")
+    race_payload("/tmp/py", 2904, "Y")
+    out = client.succeed("dsrace server 2050 /tmp/fhs "
+                         "4096:1000:4096:4096:/tmp/px 4096:2904:4096:4096:/tmp/py")
+    rst = [tuple(int(v) for v in l.split()[1:]) for l in out.strip().splitlines()]
+    assert len(rst) == RACE_N, "dsrace reported %d of %d races" % (len(rst), RACE_N)
+    from collections import Counter
+    server.log("race statuses (X, Y): %s" % dict(Counter(rst)))
+    want_race = hashlib.sha256(b"a" * 4096 + b"Y" * 2904).hexdigest()
+    server.succeed("sync; echo 3 > /proc/sys/vm/drop_caches")
+    got = server.succeed(
+        "cd %s/%s && for f in r*; do echo $f $(stat -c %%s $f) $(sha256sum < $f | cut -d' ' -f1); done"
+        % (MV, RACE_DIR)).strip().splitlines()
+    assert len(got) == RACE_N, "%d race files on the server" % len(got)
+    lost = 0
+    for i, (line, (sx, sy)) in enumerate(zip(sorted(got), rst)):
+        name, size, digest = line.split()
+        if sy != 0:
+            fail("race", "%s: Y (the request that covers X's) was not stored: status %d" % (name, sy))
+        if sx not in (0, ENODATA):
+            fail("race", "%s: X got status %d, want stored or refused" % (name, sx))
+        if int(size) != 7000 or digest != want_race:
+            lost += 1
+            if lost <= 5:
+                fail("race", "%s (statuses X=%d Y=%d): size %s and the bytes are not 4096 a's and "
+                     "2904 Y's - a stored write was replaced by the other's frame" % (name, sx, sy, size))
+    if lost:
+        fail("race", "%d of %d files lost a write that was reported stored" % (lost, RACE_N))
+    server.log("race: %d of %d files wrong" % (lost, RACE_N))
+    no_kernel_complaints("after the race")
+    server.succeed("sysctl -qw fs.leases-enable=1")
+
+    # --- two properties that are documented, not fixed (doc/security.md) ------------
+    def last_fh():
+        return client.succeed("grep '^fh ' /sys/kernel/debug/pnfs_bcachefs/layout_fh | cut -d' ' -f2").strip()
+
+    def stored_frame_plain(fh, off, what):
+        """What a peer can decode out of the payload the service sends for the key
+        at OFF: the whole stored frame, whatever part of it the file still holds."""
+        out = client.succeed("dsforge -f %s -o %d -l %d -O /tmp/held.payload server 2050 read" %
+                             (fh, off, U)).strip()
+        server.log("%s: READ at %d: %s" % (what, off, out))
+        assert "status=0" in out, "%s: the service did not serve the READ: %s" % (what, out)
+        # bcachefs's framing: a little-endian u32 length, then one zstd frame
+        # (the payload is block-padded: the length says where the frame ends)
+        client.succeed("n=$(od -An -tu4 -N4 /tmp/held.payload | tr -d ' '); "
+                       "tail -c +5 /tmp/held.payload | head -c $n | zstd -d -q -c > /tmp/held.plain")
+        return out
+
+    def plain_runs(lo, hi, ch):
+        """How many bytes of [lo, hi) of what was decoded are not CH."""
+        return int(client.succeed("tail -c +%d /tmp/held.plain | head -c %d | tr -d '%s' | wc -c" %
+                                  (lo + 1, hi - lo, ch)).strip())
+
+    # (1) an overwrite: the second block of a two-block file is overwritten with R's
+    # through the layout. The file holds R's there - the model, the server and the
+    # client all say so below - and the service still sends the frame that holds the
+    # A's: the key for the first block is the old frame with only its first block
+    # live, and the frame cannot be trimmed.
+    f = "redact.bin"
+    route("redact", put(f, 0, 2 * B, "A"), "ds")
+    route("redact", put(f, B, B, "R"), "ds")
+    fhr = last_fh()
+    check_file("redact", f)
+    stored_frame_plain(fhr, 0, "overwrite")
+    if plain_runs(B, 2 * B, "A") != 0:
+        fail("held-frame", "after an overwrite of block 1 the payload for block 0 no longer "
+             "decodes to the old bytes there: doc/security.md says it does and this is the "
+             "documented property (if the service now trims or re-encodes, the document is "
+             "what has to change)")
+
+    # (2) a truncate: the second block is cut off; the key for the first keeps the
+    # frame of both.
+    f = "truncd.bin"
+    route("truncd", put(f, 0, 2 * B, "T"), "ds")
+    fht = last_fh()
+    trunc(f, B)
+    check_file("truncd", f)
+    stored_frame_plain(fht, 0, "truncate")
+    if plain_runs(B, 2 * B, "T") != 0:
+        fail("held-frame", "after a truncate to one block the payload for block 0 no longer "
+             "decodes to the old bytes of block 1: doc/security.md says it does")
+
+    # (3) a peer that lies about the zeros. The frame says the whole block is Z's but
+    # the request is 1000 bytes of it; the service cannot decode to check, stores it,
+    # and when the file is extended past that point - without any write - the Z's
+    # between the request's end and the block's are in the file.
+    f = "liar.bin"
+    put(f, 0, B, "a")
+    fhl = last_fh()
+    stl = forge(fhl, B, 1000, B, B, B, "Z")
+    server.log("lying tail write: status %d" % stl)
+    if stl != 0:
+        fail("zero-fill-trust", "the service refused a tail whose frame is not zeros past the "
+             "request (status %d): doc/security.md says it cannot tell" % stl)
+    else:
+        client.succeed("truncate -s %d %s/%s && sync" % (3 * B, CM, f))
+        server.succeed("sync; echo 3 > /proc/sys/vm/drop_caches")
+        got = server.succeed("dd if=%s/%s bs=1 skip=%d count=%d status=none | tr -d '\\000' | wc -c" %
+                             (MV, f, B + 1000, B - 1000)).strip()
+        server.log("lying tail: %s non-zero bytes between the request's end and the block's end "
+                   "after a truncate up" % got)
+        if int(got) == 0:
+            fail("zero-fill-trust", "the lie did not show up after the file was extended: "
+                 "doc/security.md says it does")
+        # and no further than the block: the next blocks are a hole
+        beyond = server.succeed("dd if=%s/%s bs=%d skip=2 count=1 status=none | tr -d '\\000' | wc -c" %
+                                (MV, f, B)).strip()
+        if int(beyond) != 0:
+            fail("zero-fill-trust", "bytes past the lying block are not zeros (%s non-zero)" % beyond)
+    # the file is not what the model says (that is the point), so the movers below
+    # and their checks leave it out
+    model.pop(f, None)
+    no_kernel_complaints("after the documented-property arms")
 
     if failures:
         server.log("FAILURES:\n" + "\n".join(failures))

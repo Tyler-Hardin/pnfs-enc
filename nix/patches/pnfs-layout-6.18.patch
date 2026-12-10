@@ -91,10 +91,10 @@ index 062ebd9c2..dcf768d72 100644
  struct compressed_bio {
 diff --git a/fs/btrfs/encoded_extent.c b/fs/btrfs/encoded_extent.c
 new file mode 100644
-index 000000000..4563eedd5
+index 000000000..3844ae01b
 --- /dev/null
 +++ b/fs/btrfs/encoded_extent.c
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,423 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Encoded extent I/O for btrfs, as an encoded_extent_ops backend.
@@ -261,12 +261,21 @@ index 000000000..4563eedd5
 +		return -ENODATA;
 +
 +	/*
-+	 * btrfs's read answers with the blob it decoded out of, whose start is
-+	 * @unit_offset: the live range begins at the blob's start rather than
-+	 * somewhere inside it, which is why plain_offset stays zero.
++	 * What btrfs answered is the live range from @offset to the end of the
++	 * extent as it is mapped now - args.len, clipped to the end of the file -
++	 * and where that range starts inside the frame's plaintext
++	 * (args.unencoded_offset). The frame itself is the whole extent as it was
++	 * written (args.unencoded_len), and it is NOT all live: a later write
++	 * into the middle of an extent trims the mapping and leaves the frame
++	 * as it was, so the frame's plaintext before and after the live range is
++	 * old data the file no longer holds. Describing the frame's whole length
++	 * as the live range (this used to) makes the peer take the overwritten
++	 * bytes as the file's, and after a truncate it takes bytes past the end
++	 * as the file's too. See encoded_extent_read_desc.
 +	 */
-+	desc->unit_offset	= offset - args.unencoded_offset;
-+	desc->unit_len		= args.unencoded_len;
++	desc->unit_offset	= offset;
++	desc->unit_len		= args.len;
++	desc->plain_offset	= args.unencoded_offset;
 +	desc->compression	= args.compression;
 +	desc->encrypted		= false;
 +
@@ -371,8 +380,11 @@ index 000000000..4563eedd5
 +		goto out_free;
 +	}
 +
-+	desc->unit_offset	= em->start - em->offset;
-+	desc->unit_len		= em->ram_bytes;
++	/* The live range of the mapping, and where it starts in the frame: the
++	 * same description a read gives (see btrfs_encoded_extent_read()). */
++	desc->unit_offset	= em->start;
++	desc->unit_len		= em->len;
++	desc->plain_offset	= em->offset;
 +	desc->compression	= ret;
 +	desc->encrypted		= false;
 +	ret = 0;
@@ -2307,10 +2319,10 @@ index 000000000..194a54559
 +#endif /* _NFS_BCACHEFS_DS_H */
 diff --git a/fs/nfs/bcachefs_layout.c b/fs/nfs/bcachefs_layout.c
 new file mode 100644
-index 000000000..e97a6dd0a
+index 000000000..48ca9c1bd
 --- /dev/null
 +++ b/fs/nfs/bcachefs_layout.c
-@@ -0,0 +1,2222 @@
+@@ -0,0 +1,2305 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * pNFS layout driver for bcachefs encoded extents: the client side.
@@ -2474,14 +2486,14 @@ index 000000000..e97a6dd0a
 +static atomic_t bc_stat_lseg_alloc = ATOMIC_INIT(0);
 +static atomic_t bc_stat_lseg_alloc_err = ATOMIC_INIT(0);
 +static atomic_t bc_stat_read_pagelist = ATOMIC_INIT(0);
-+/* bc_readahead_expand()/bc_expand_read_folio(): how often each was called,
-+ * and of those, how often there was a unit_max to align to and the window
-+ * or folio was not already aligned/at EOF, so an actual expand/fetch call
-+ * happened. ra_calls/ra_expanded moving in lockstep with rf_calls staying
-+ * near zero (or vice versa) is the fast way to tell which path a given
-+ * workload is actually taking. */
++/* bc_readahead_expand(): how often it was called, and of those, how often
++ * there was a unit_max to align to and the window was not already aligned/at
++ * EOF, so an actual expansion happened. */
 +static atomic_t bc_stat_ra_calls = ATOMIC_INIT(0);
 +static atomic_t bc_stat_ra_expanded = ATOMIC_INIT(0);
++/* bc_expand_fault(): faults on an absent page that mm's own read-around was not
++ * going to serve (rf_calls), and of those the ones that started a fetch of the
++ * rest of the unit (rf_expanded). */
 +static atomic_t bc_stat_rf_calls = ATOMIC_INIT(0);
 +static atomic_t bc_stat_rf_expanded = ATOMIC_INIT(0);
 +/* Requests the read side declined itself, before asking the service. */
@@ -3019,8 +3031,7 @@ index 000000000..e97a6dd0a
 +
 +/*
 + * This inode's current alignment granularity (unit_max * pg_units), or 0 if
-+ * there is nothing to align to yet. Shared by bc_readahead_expand() and
-+ * bc_expand_read_folio(), the two places that need it.
++ * there is nothing to align to yet.
 + *
 + * nfs_have_layout() is a bare, unlocked pointer read - every existing caller
 + * treats it as a hint and re-reads nfsi->layout under i_lock before touching
@@ -3032,8 +3043,8 @@ index 000000000..e97a6dd0a
 + * cast.
 + *
 + * The cast itself needs no type check: this is only ever reached through
-+ * this driver's own ->expand_readahead/->expand_read_folio vtable entries
-+ * (pnfs_expand_readahead()/pnfs_expand_read_folio(), pnfs.h) - every
++ * this driver's own ->expand_readahead vtable entry
++ * (pnfs_expand_readahead(), pnfs.h) - every
 + * pnfs_layout_hdr for this mount was allocated by
 + * pnfs_curr_ld->alloc_layout_hdr, the same driver for the mount's whole
 + * lifetime, so a non-NULL nfsi->layout on a call that reached here is always
@@ -3093,6 +3104,18 @@ index 000000000..e97a6dd0a
 + * low the expansion under-reaches, which costs nothing beyond what today's
 + * code already costs, and if it is stale high the request still gets a
 + * short, honest answer back exactly as an unexpanded one would.
++ *
++ * There is deliberately no counterpart in ->read_folio. One existed - it
++ * started a fetch of the rest of the folio's unit with
++ * page_cache_ra_unbounded() - and it took mapping.invalidate_lock a second
++ * time: ->read_folio is called with that lock held shared (filemap_fault() and
++ * filemap_create_folio() both hold it across the call; see
++ * Documentation/filesystems/locking.rst), and page_cache_ra_unbounded() takes
++ * it itself. A recursive read acquisition deadlocks as soon as a writer of
++ * that lock queues between the two, and lockdep reports it on the first mmap
++ * fault that gets there (doc/gotchas.md 53). What that hook was for - a page
++ * fault mm gives no read-around - is bc_expand_fault(), called before
++ * filemap_fault() takes the lock.
 + */
 +static void
 +bc_readahead_expand(struct inode *inode, struct readahead_control *ractl)
@@ -3128,50 +3151,117 @@ index 000000000..e97a6dd0a
 +}
 +
 +/*
-+ * The single-folio counterpart: nfs_read_folio()'s own call, for the folio
-+ * that reached it instead of ->readahead() because mmap's read-around
-+ * recentred on a fault whose neighbours were already cached - see this
-+ * function's own vtable comment in pnfs.h for why that happens and why
-+ * ->expand_readahead alone cannot reach this case.
-+ *
-+ * @folio is already locked and already in the mapping (nfs_read_folio()'s
-+ * caller put it there); this must not touch it. page_cache_ra_unbounded()
-+ * (unlike readahead_expand()) tolerates a present folio in its range - it
-+ * flushes whatever contiguous batch it has built so far and skips past the
-+ * gap rather than aborting (mm/readahead.c) - which is what makes it safe to
-+ * ask for the whole unit here, @folio included, rather than carving @folio's
-+ * own range out of the request. Fire-and-forget: ->readahead() dispatches the
-+ * fetch and returns, it does not wait for it, so this adds no latency to the
-+ * read nfs_read_folio() itself is about to do for @folio.
++ * mm's read-around, as do_sync_mmap_readahead() (mm/filemap.c) decides it: a
++ * miss is served by a window around the fault unless the mapping is marked
++ * random, readahead is off, or the file has missed more than MMAP_LOTSAMISS
++ * (100, private to that file) times more than it has hit. The fault handler
++ * cannot ask mm what it is going to do, so this is that test, and it is kept
++ * to the three inputs it reads. If it drifts the failure is a harmless one:
++ * expanding when mm was going to read around anyway fetches a unit that the
++ * window would have covered (page_cache_ra_unbounded() skips what is present),
++ * and not expanding when mm gives up leaves the page to be fetched alone.
 + */
-+static void
-+bc_expand_read_folio(struct inode *inode, struct file *file, struct folio *folio)
++#define BC_MMAP_LOTSAMISS	100
++
++static bool bc_mm_reads_around(struct vm_area_struct *vma, struct file *file)
 +{
-+	size_t granularity = bc_inode_ra_granularity(inode);
++	if (vma->vm_flags & VM_HUGEPAGE)
++		return true;
++	if ((vma->vm_flags & (VM_RAND_READ | VM_EXEC)) == VM_RAND_READ)
++		return false;
++	if (!file->f_ra.ra_pages)
++		return false;
++	if (vma->vm_flags & VM_SEQ_READ)
++		return true;
++	/* it counts the miss before it tests, so the test is against one more */
++	return READ_ONCE(file->f_ra.mmap_miss) + 1 <= BC_MMAP_LOTSAMISS;
++}
++
++/*
++ * The fault-path counterpart of bc_readahead_expand(), for the page fault mm
++ * gives no read-around: the one page it is going to read comes to ->read_folio
++ * alone, and every such page costs a whole unit at the service (a 4 KiB random
++ * mmap read of a 64 MiB file was 16384 service reads and 60 times the bytes it
++ * needed, against 763 and twice with this: doc/gotchas.md 53).
++ *
++ * Called from nfs_vm_fault() before filemap_fault(), so mapping->invalidate_lock
++ * is NOT held and page_cache_ra_unbounded() takes it once. (It used to be called
++ * from ->read_folio, where filemap_fault() holds it already: a recursive
++ * acquisition.) It starts the fetch of the unit the fault is in and does not wait
++ * for it; filemap_fault() then finds the page in the cache - locked, being read -
++ * and waits for that.
++ *
++ * mm does its I/O without the fault lock where it can (maybe_unlock_mmap_for_io()),
++ * so a read of a whole unit is not started under mmap_lock either: when the fault
++ * allows a retry, the lock is dropped as mm does it, the fetch is started, and
++ * VM_FAULT_RETRY sends the fault round again - the second time round the page is
++ * in the cache and nothing is expanded (FAULT_FLAG_TRIED). A fault that cannot
++ * retry starts the fetch under the lock, which is also what mm's read-around does
++ * for it.
++ *
++ * Only a first-try read fault on a page that is not in the cache and that mm is
++ * not going to read around: a write fault (page_mkwrite has its own path), a
++ * fault that must not wait (RETRY_NOWAIT, GUP's FOLL_NOWAIT), a retry, and a
++ * page already there all go straight to filemap_fault(). The window is the unit
++ * the page is in, as bc_readahead_expand() would make it, clamped to i_size.
++ */
++static vm_fault_t bc_expand_fault(struct vm_fault *vmf)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct file *file = vma->vm_file;
++	struct address_space *mapping = file->f_mapping;
++	struct inode *inode = mapping->host;
++	struct file *fpin = NULL;
 +	loff_t pos, unit_start, unit_end, i_size;
-+	struct address_space *mapping = folio->mapping;
++	size_t granularity;
++	struct folio *folio;
 +	DEFINE_READAHEAD(ractl, file, &file->f_ra, mapping, 0);
++
++	if (vmf->flags & (FAULT_FLAG_WRITE | FAULT_FLAG_MKWRITE |
++			  FAULT_FLAG_TRIED | FAULT_FLAG_RETRY_NOWAIT))
++		return 0;
++	if (bc_mm_reads_around(vma, file))
++		return 0;
++
++	/* a page that is there is filemap_fault()'s, locked or not, uptodate or not */
++	folio = filemap_get_folio(mapping, vmf->pgoff);
++	if (!IS_ERR(folio)) {
++		folio_put(folio);
++		return 0;
++	}
 +
 +	atomic_inc(&bc_stat_rf_calls);
 +
-+	if (!granularity || !mapping)
-+		return;
++	granularity = bc_inode_ra_granularity(inode);
++	if (!granularity)
++		return 0;
 +
-+	pos = folio_pos(folio);
++	pos = (loff_t)vmf->pgoff << PAGE_SHIFT;
 +	i_size = i_size_read(inode);
 +	if (pos >= i_size)
-+		return;
++		return 0;
 +
 +	unit_start = (pos / (loff_t)granularity) * (loff_t)granularity;
 +	unit_end = unit_start + granularity;
 +	if (unit_end > i_size)
 +		unit_end = DIV_ROUND_UP_ULL(i_size, PAGE_SIZE) * PAGE_SIZE;
 +	if (unit_end <= unit_start)
-+		return;
++		return 0;
 +
 +	atomic_inc(&bc_stat_rf_expanded);
++
++	if (fault_flag_allow_retry_first(vmf->flags)) {
++		fpin = get_file(file);
++		release_fault_lock(vmf);
++	}
++
 +	ractl._index = unit_start >> PAGE_SHIFT;
 +	page_cache_ra_unbounded(&ractl, (unit_end - unit_start) >> PAGE_SHIFT, 0);
++
++	if (!fpin)
++		return 0;
++	fput(fpin);
++	return VM_FAULT_RETRY;
 +}
 +
 +static void
@@ -3499,8 +3589,13 @@ index 000000000..e97a6dd0a
 +	}
 +	c = io->bl->codec[codec];
 +
-+	unit_end = desc->unit_offset + desc->unit_len;
-+	if (io->offset < desc->unit_offset || io->offset >= unit_end) {
++	/*
++	 * The descriptor's numbers are the peer's, so no sum of them is formed
++	 * unchecked: a hostile service could make either wrap and get a range
++	 * this driver then trusts. A unit that wraps the offset space is not one.
++	 */
++	if (check_add_overflow(desc->unit_offset, desc->unit_len, &unit_end) ||
++	    io->offset < desc->unit_offset || io->offset >= unit_end) {
 +		atomic_inc(&bc_stat_read_decline_range);
 +		goto out_not_encoded;
 +	}
@@ -3510,7 +3605,8 @@ index 000000000..e97a6dd0a
 +	 * desc->plain_offset into it, so what has to fit a unit's buffer is where
 +	 * the live range ends inside the frame, not the live length on its own.
 +	 */
-+	if (desc->plain_offset + desc->unit_len > io->bl->unit_max) {
++	if (desc->plain_offset > io->bl->unit_max ||
++	    desc->unit_len > io->bl->unit_max - desc->plain_offset) {
 +		atomic_inc(&bc_stat_read_decline_reach);
 +		goto out_failed;
 +	}
@@ -4356,11 +4452,10 @@ index 000000000..e97a6dd0a
 +	.expand_readahead	= bc_readahead_expand,
 +	/*
 +	 * Optional, and checked for NULL by the one caller
-+	 * (pnfs_expand_read_folio(), pnfs.h) - the degenerate case
-+	 * ->expand_readahead cannot reach: see bc_expand_read_folio()'s own
-+	 * comment for why it exists and what it has to be careful not to do.
++	 * (pnfs_expand_fault(), pnfs.h, from nfs_vm_fault()): the mmap fault mm
++	 * gives no read-around. See bc_expand_fault().
 +	 */
-+	.expand_read_folio	= bc_expand_read_folio,
++	.expand_fault		= bc_expand_fault,
 +	/*
 +	 * pnfs_sync_inode() calls this without a NULL check, and it is reached
 +	 * from nfs_wb_all() on every flush of a file on this mount; leaving it
@@ -4533,6 +4628,44 @@ index 000000000..e97a6dd0a
 +
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("pNFS layout driver for bcachefs encoded extents");
+diff --git a/fs/nfs/file.c b/fs/nfs/file.c
+index d1c138a41..62534bdde 100644
+--- a/fs/nfs/file.c
++++ b/fs/nfs/file.c
+@@ -688,8 +688,32 @@ static vm_fault_t nfs_vm_page_mkwrite(struct vm_fault *vmf)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_NFS_V4_1
++/*
++ * A read fault, with a chance for the layout driver to widen the fetch first.
++ *
++ * It has to be here and not in ->read_folio: filemap_fault() holds
++ * mapping->invalidate_lock shared across ->read_folio, and the widening
++ * (page_cache_ra_unbounded()) takes that lock itself - a recursive read
++ * acquisition lockdep reports and a writer queueing between the two would turn
++ * into a deadlock (doc/gotchas.md 53). From here the lock is not held. Layout
++ * types that have nothing to widen (every one but ours) leave ->expand_fault
++ * NULL and this is filemap_fault() behind one test; a kernel without NFSv4.1
++ * does not have this function at all.
++ */
++static vm_fault_t nfs_vm_fault(struct vm_fault *vmf)
++{
++	vm_fault_t ret = pnfs_expand_fault(vmf);
++
++	return ret ? ret : filemap_fault(vmf);
++}
++#define NFS_VM_FAULT	nfs_vm_fault
++#else
++#define NFS_VM_FAULT	filemap_fault
++#endif
++
+ static const struct vm_operations_struct nfs_file_vm_ops = {
+-	.fault = filemap_fault,
++	.fault = NFS_VM_FAULT,
+ 	.map_pages = filemap_map_pages,
+ 	.page_mkwrite = nfs_vm_page_mkwrite,
+ };
 diff --git a/fs/nfs/internal.h b/fs/nfs/internal.h
 index b31824b15..b9a260d64 100644
 --- a/fs/nfs/internal.h
@@ -4613,10 +4746,10 @@ index e389fb515..eef23c06b 100644
  
  /*
 diff --git a/fs/nfs/pnfs.h b/fs/nfs/pnfs.h
-index 9d612bed7..5a321c2ef 100644
+index 9d612bed7..7624fbf81 100644
 --- a/fs/nfs/pnfs.h
 +++ b/fs/nfs/pnfs.h
-@@ -179,6 +179,40 @@ struct pnfs_layoutdriver_type {
+@@ -179,6 +179,44 @@ struct pnfs_layoutdriver_type {
  	int (*prepare_layoutstats) (struct nfs42_layoutstat_args *args);
  
  	void (*cancel_io)(struct pnfs_layout_segment *lseg);
@@ -4636,28 +4769,32 @@ index 9d612bed7..5a321c2ef 100644
 +				 struct readahead_control *ractl);
 +
 +	/*
-+	 * Optional: the single-folio counterpart to ->expand_readahead.
-+	 * nfs_read_folio() reaches this folio instead of ->readahead() when
-+	 * mmap's read-around recentred on a fault whose neighbours were
-+	 * already cached - the kernel's own bulk readahead allocator stops at
-+	 * the first present folio and never calls ->readahead() for an empty
-+	 * result, so ->expand_readahead never gets a chance to run at all for
-+	 * this request. @folio is already locked and already in the mapping;
-+	 * this must not touch it, only kick off a best-effort, asynchronous
-+	 * fetch for whatever else the driver's own unit needs - see
-+	 * page_cache_ra_unbounded() (mm/readahead.h), which (unlike
-+	 * readahead_expand()) tolerates and skips over a present folio in its
-+	 * range instead of aborting, which is what makes it safe to call here
-+	 * at all. NULL is "nothing to widen to", the common case;
-+	 * pnfs_expand_read_folio() is what callers use, and it is the NULL
-+	 * check.
++	 * Optional: the mmap counterpart to ->expand_readahead, called from
++	 * nfs_vm_fault() BEFORE filemap_fault(), with the fault lock (mmap_lock or
++	 * the VMA lock) held and mapping->invalidate_lock NOT held.
++	 *
++	 * That is the point of it being here and not in ->read_folio: a fault
++	 * that finds no page in the cache and gets no read-around from mm (random
++	 * access, MADV_RANDOM, or a file that has missed more than it has hit -
++	 * do_sync_mmap_readahead(), mm/filemap.c) reaches ->read_folio for the one
++	 * page, and a driver whose backend charges for a larger unit than a page
++	 * pays that unit for every page. Widening it from ->read_folio takes
++	 * invalidate_lock a second time, because filemap_fault() holds it shared
++	 * across ->read_folio and page_cache_ra_unbounded() takes it itself
++	 * (doc/gotchas.md 53). Here the lock is free.
++	 *
++	 * Returns 0 to carry on into filemap_fault(), or VM_FAULT_RETRY if the
++	 * driver dropped the fault lock to start I/O and the fault must be taken
++	 * again (the same contract as filemap_fault's own, and what it does
++	 * whenever it has to wait for I/O). NULL is "nothing to widen to", the
++	 * common case; pnfs_expand_fault() is what callers use, and it is the
++	 * NULL check.
 +	 */
-+	void (*expand_read_folio)(struct inode *inode, struct file *file,
-+				  struct folio *folio);
++	vm_fault_t (*expand_fault)(struct vm_fault *vmf);
  };
  
  struct pnfs_commit_ops {
-@@ -531,7 +565,8 @@ pnfs_mark_request_commit(struct nfs_page *req, struct pnfs_layout_segment *lseg,
+@@ -531,7 +569,8 @@ pnfs_mark_request_commit(struct nfs_page *req, struct pnfs_layout_segment *lseg,
  {
  	struct pnfs_ds_commit_info *fl_cinfo = cinfo->ds;
  
@@ -4667,7 +4804,7 @@ index 9d612bed7..5a321c2ef 100644
  		return false;
  	fl_cinfo->ops->mark_request_commit(req, lseg, cinfo, ds_commit_idx);
  	return true;
-@@ -594,6 +629,31 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
+@@ -594,6 +633,33 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
  	return NFS_SERVER(inode)->pnfs_curr_ld->sync(inode, datasync);
  }
  
@@ -4686,20 +4823,22 @@ index 9d612bed7..5a321c2ef 100644
 +		NFS_SERVER(inode)->pnfs_curr_ld->expand_readahead(inode, ractl);
 +}
 +
-+static inline void
-+pnfs_expand_read_folio(struct inode *inode, struct file *file,
-+		       struct folio *folio)
++static inline vm_fault_t
++pnfs_expand_fault(struct vm_fault *vmf)
 +{
++	struct inode *inode = file_inode(vmf->vma->vm_file);
++
 +	if (!pnfs_enabled_sb(NFS_SERVER(inode)))
-+		return;
-+	if (NFS_SERVER(inode)->pnfs_curr_ld->expand_read_folio)
-+		NFS_SERVER(inode)->pnfs_curr_ld->expand_read_folio(inode, file, folio);
++		return 0;
++	if (NFS_SERVER(inode)->pnfs_curr_ld->expand_fault)
++		return NFS_SERVER(inode)->pnfs_curr_ld->expand_fault(vmf);
++	return 0;
 +}
 +
  static inline bool
  pnfs_layoutcommit_outstanding(struct inode *inode)
  {
-@@ -768,6 +828,17 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
+@@ -768,6 +834,17 @@ pnfs_sync_inode(struct inode *inode, bool datasync)
  	return 0;
  }
  
@@ -4708,50 +4847,20 @@ index 9d612bed7..5a321c2ef 100644
 +{
 +}
 +
-+static inline void
-+pnfs_expand_read_folio(struct inode *inode, struct file *file,
-+		       struct folio *folio)
++static inline vm_fault_t
++pnfs_expand_fault(struct vm_fault *vmf)
 +{
++	return 0;
 +}
 +
  static inline bool
  pnfs_layoutcommit_outstanding(struct inode *inode)
  {
 diff --git a/fs/nfs/read.c b/fs/nfs/read.c
-index fe41e4272..8b50404a3 100644
+index fe41e4272..08ef441cc 100644
 --- a/fs/nfs/read.c
 +++ b/fs/nfs/read.c
-@@ -415,6 +415,29 @@ int nfs_read_folio(struct file *file, struct folio *folio)
- 	if (NFS_STALE(inode))
- 		goto out_unlock;
- 
-+	/*
-+	 * This folio reaches here, instead of through ->readahead(), exactly
-+	 * when mmap's own read-around (do_sync_mmap_readahead(), filemap.c)
-+	 * recentred on a fault whose surrounding pages were already in cache:
-+	 * page_cache_ra_order()'s bulk loop stops at the first present folio
-+	 * and never calls ->readahead() at all for an empty result, so a
-+	 * layout type whose backend charges for a larger unit than one page
-+	 * never gets the chance pnfs_expand_readahead() exists for. A single
-+	 * sequential mmap reader hits exactly this shape on every unit after
-+	 * the first: see the commit this landed in for the measurement.
-+	 *
-+	 * pnfs_expand_read_folio() is this folio's own chance, the one
-+	 * remaining call site for a request this driver can still widen: it
-+	 * fires a best-effort, async fetch for whatever the rest of the unit
-+	 * still needs, through page_cache_ra_unbounded() - which (unlike
-+	 * readahead_expand()) tolerates and skips a present folio mid-range
-+	 * rather than aborting - so it is safe to call even though @folio
-+	 * itself is already locked and already in the mapping. It does not
-+	 * touch @folio or block on what it starts; the ordinary read below
-+	 * still does the one page this call actually has to return.
-+	 */
-+	pnfs_expand_read_folio(inode, file, folio);
-+
- 	ret = nfs_netfs_read_folio(file, folio);
- 	if (ret)
- 		ret = nfs_do_read_folio(file, folio);
-@@ -456,6 +479,17 @@ void nfs_readahead(struct readahead_control *ractl)
+@@ -456,6 +456,17 @@ void nfs_readahead(struct readahead_control *ractl)
  	} else
  		ctx = get_nfs_open_context(nfs_file_open_context(file));
  
@@ -5103,10 +5212,10 @@ index 000000000..25c79dd93
 +};
 diff --git a/fs/nfsd/encoded_ds.c b/fs/nfsd/encoded_ds.c
 new file mode 100644
-index 000000000..ffb01796f
+index 000000000..4b08299c0
 --- /dev/null
 +++ b/fs/nfsd/encoded_ds.c
-@@ -0,0 +1,1135 @@
+@@ -0,0 +1,1162 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * The encoded-extent data service: move a filesystem's compressed, checksummed
@@ -5864,6 +5973,7 @@ index 000000000..ffb01796f
 +	const struct encoded_extent_codec *codec;
 +	struct encoded_ds_file f;
 +	u64 start;
++	u32 max_unit;
 +	int ret;
 +
 +	atomic_inc(&ds_nr_write);
@@ -5876,6 +5986,32 @@ index 000000000..ffb01796f
 +	ret = encoded_ds_open(rqstp, &args->addr, O_RDWR, &f);
 +	if (ret)
 +		goto out_err;
++
++	/*
++	 * A filesystem whose unit_max is 0 is not served at all: no layout is
++	 * offered for it, and the read procedure refuses it (below). A write has
++	 * to be refused the same way, and by the same test, for a reason that is
++	 * more than tidiness: what a peer can store through this procedure is read
++	 * back by everyone, locally too. bcachefs with an encoded_extent_max above
++	 * what one bio holds (BIO_MAX_VECS pages, 1 MiB) is such a filesystem, and
++	 * a forged frame of more than that is accepted by the write path - the
++	 * filesystem's own writers never make one - and then takes the kernel down
++	 * in bvec_alloc() when anything reads the file: a BUG on the server from a
++	 * peer's WRITE (doc/gotchas.md 55). A unit larger than the filesystem's
++	 * own ceiling is not one it serves either; a backend need not repeat the
++	 * check, though every one still has its own.
++	 */
++	max_unit = f.ops->unit_max(file_inode(f.file));
++	if (!max_unit) {
++		encoded_ds_close(&f);
++		ret = -EINVAL;
++		goto out_err;
++	}
++	if (args->desc.unit_len > max_unit) {
++		encoded_ds_close(&f);
++		ret = -ENODATA;
++		goto out_err;
++	}
 +
 +	/*
 +	 * The peer named the codec by position in the layout's list and this

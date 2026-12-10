@@ -472,7 +472,8 @@ position in this list, and `nix/tests/` refers to them by number.
     gating the loosened condition on `BCH_WRITE_encoded_only` and keeping
     the original, strict equality for everything else.
 
-39. **Reads wasted ~68% of the bytes they fetched for a sequential reader,
+39. **[The `bc_expand_read_folio()` half is gone: it deadlocked in principle and lockdep
+    found it, 53. `bc_readahead_expand()` stands.] Reads wasted ~68% of the bytes they fetched for a sequential reader,
     because requests routinely straddled a unit instead of landing on its
     boundary.** `bc_pg_bsize()` sizes a request to a whole number of units,
     but `nfs_generic_pg_test()` cuts a batch by byte *count* from wherever it
@@ -813,9 +814,11 @@ position in this list, and `nix/tests/` refers to them by number.
     at the key's pointer showed a zstd frame whose literals were kernel pointers.
     Fix: the buffer is allocated in whole pages, and `bc_ds_buffer_pages()` refuses a
     buffer that is not page aligned (WARN once, NULL, the range goes to the MDS) instead of
-    trusting every caller. Measured with the mitigation bypassed in a scratch build,
-    512-byte blocks, the repro of this entry plus the shapes above: **59 of 70 files wrong
-    before the fix, 0 of 91 after.** The mitigation is deliberately still in the tree -
+    trusting every caller. Measured with the mitigation bypassed
+    (the adversarial pass: 19 shapes x 12 repeats x 2 modes, 512-byte blocks): **0 of 228 files
+    wrong with the whole-page buffer, 54 of 228 with the old slab allocation.** (This entry
+    used to say 59 of 70 before and 0 of 91 after, from a different and smaller set of runs;
+    the two pairs do not compare, and the 228-run figure is the one that was repeated.) The mitigation is deliberately still in the tree -
     removing it is a release decision (it is one `if` in
     `bch2_encoded_extent_unit_max()` and the `encoded-limits` arm that checks it) - and
     the "cause unexplained" claims elsewhere were wrong in the other direction: the old
@@ -957,3 +960,124 @@ position in this list, and `nix/tests/` refers to them by number.
     in the middle of a file that NFS does not extend costs the MDS's read-modify-write. (4) Writes to
     different units of one file still run in parallel (shared `i_rwsem`); two writers of overlapping ranges
     remain last-writer-wins per unit, as for any two unlocked writers.
+
+53. **[VERIFIED] The client's read path took `mapping.invalidate_lock` twice: a recursive read
+    acquisition lockdep reports, and a deadlock when a writer queues between the two.** An
+    adversarial pass ran fsx (mmap reads and writes) on two clients under a lock-validator kernel
+    and got, on both, `WARNING: possible recursive locking detected`: `filemap_fault()` holds
+    `mapping.invalidate_lock` (shared) across `->read_folio` (so do `filemap_create_folio()` and
+    the contract in `Documentation/filesystems/locking.rst`: `read_folio` is called with
+    `invalidate_lock` shared), `nfs_read_folio()` -> `bc_expand_read_folio()` ->
+    `page_cache_ra_unbounded()`, which takes the same lock itself. An rwsem read lock taken twice
+    by one task deadlocks as soon as a writer queues in between. **Whether any writer exists on an NFS
+    client's mapping is the open question**: I searched this tree (`fs/nfs`, `mm/`, `fs/open.c`) and
+    found none - `fs/nfs` never takes `invalidate_lock` exclusively, and the generic takers
+    (`filemap_invalidate_inode()`, `secretmem`, `fallocate` for filesystems that opt in) are not on an
+    NFS file's path. So this is [VERIFIED] a lockdep violation and a hazard that needs only the next
+    writer (a client-side hole punch or clone, a later kernel, an out-of-tree module), and
+    [SUSPECTED, not found] not a hang anyone can hit today. QA's suggestion of a punch racing a fault
+    describes what the deadlock would look like, not a reachable path on this client. Nothing hung in
+    any run: lockdep sees it on the first fault that gets there, which is the point of it.
+
+    Reproduced first on the tree as it was (`encoded-lockdep` on the previous kernel: the
+    report on both clients, at 18 s and 31 s of the workload, the stack above), then fixed, then
+    the same check passing. The check is new: `nix/kernel.nix`'s `lockdep` variant (PROVE_LOCKING,
+    DEBUG_ATOMIC_SLEEP, hung-task detection; a debug kernel nothing else boots, the shipped one
+    byte-identical - `kernel-identity`), the bcachefs module rebuilt against it, fsx through mmap on
+    two clients, a mmap reader of a file the server keeps punching holes in, a sequential mmap
+    reader, and a dmesg grep on all three machines for lockdep reports, WARN, BUG, hung tasks,
+    sleep in atomic context and the validator turning itself off. It first asserts that the
+    validator is on, since an empty dmesg from a kernel without it proves nothing.
+
+    **The fix has two halves, in two commits.** First the folio hook is dropped from `->read_folio`
+    (the `->expand_read_folio` op, `pnfs_expand_read_folio()`, its call in `nfs_read_folio()`, which is
+    stock again). That is the minimal safe change and it is what QA suggested - and on its own it
+    costs random mmap reads dearly (below). Then what the hook was *for* is done where the lock is
+    free: **`nfs_vm_fault()`** (`fs/nfs/file.c`, `CONFIG_NFS_V4_1` only; without it `.fault` is still
+    `filemap_fault`) calls a new optional layout-driver op, `->expand_fault` (`pnfs_expand_fault()`,
+    `pnfs.h`; NULL is one test), and then `filemap_fault()`. `bc_expand_fault()`
+    (`fs/nfs/bcachefs_layout.c`) widens only a first-try *read* fault (not WRITE/MKWRITE, not a retry, not
+    RETRY_NOWAIT) on a page that is not in the cache and that mm's own read-around is not going to
+    serve (`bc_mm_reads_around()` is `do_sync_mmap_readahead()`'s test: VM_RAND_READ, no ra_pages,
+    VM_SEQ_READ, `MMAP_LOTSAMISS`), so sequential mmap and everything mm handles run exactly as
+    before. The window is the layout's unit around the faulting index, clamped to i_size, started with
+    `page_cache_ra_unbounded()` - which takes `invalidate_lock` once, because the fault handler runs
+    before `filemap_fault()` does. Like mm's own read-around it starts the I/O without the fault lock:
+    when the fault may retry it drops the lock (`release_fault_lock()`), starts the fetch and returns
+    `VM_FAULT_RETRY`; the retry finds the page in the cache and goes straight to `filemap_fault()`. No
+    core mm is touched. `rf_calls`/`rf_expanded` are back.
+
+    **What the hook was worth, measured** (a scratch bench: a 64 MiB file read cold through the layout,
+    three repeats of each shape, identical every repeat; "removed" is the first half alone):
+
+    | shape | read-folio hook | hook removed | fault handler (shipped) |
+    |---|---|---|---|
+    | sequential mmap (with and without MADV_SEQUENTIAL), `dd` 1 MiB, 64 KiB-stride mmap | 256-257 service reads, waste 0.145-0.148, `rf_calls` 0 | the same | the same (257 / 0.148, 256 / 0.145) |
+    | random 4 KiB mmap reads (fio, 20 s) | 763 service reads, waste 2.04 | 16384 reads, **waste 60.8** | **258 reads, waste 0.152** |
+    | random 16 KiB mmap reads (4000 I/Os) | 756 reads, waste 2.02, 0.85-2.3 s | 16000 reads, waste 60.7, 13.1-13.6 s | 258 reads, waste 0.152, 0.70-0.84 s |
+
+    The sequential shapes never reached the hook (`rf_calls` 0 on every one, the suites' mmap arm too: gotcha
+    39's "waste under 4% for the mmap arm" was the readahead expansion and the unit-aligned request, not
+    this), and still do not. The random shapes are what it was for: mm gives a mapping that misses more
+    than it hits no read-around (`MMAP_LOTSAMISS`), every fault arrives as one page, and each page cost a
+    whole unit at the service. The fault handler is better than the hook was - each unit is fetched once
+    (258 reads for 256 units, against about three per unit). [SUSPECTED, not tested: the hook ran with the
+    faulting folio already in the cache and locked, so `page_cache_ra_unbounded()` fetched around it in
+    pieces, where the handler runs first and fetches the unit whole.] Random `pread(2)` was never affected (it reaches
+    `->readahead`).
+
+    **The tests, both ways.** `encoded-lockdep` passes 6 of 6 on the final shape (3 without and 3 with the
+    assertion that `rf_expanded` moved, 32 fault-path expansions in each run, so the validator saw the new
+    code run), and fails 4 of 4 with the old hook put back in `->read_folio` beside the new one (a scratch
+    patch, nothing committed): `possible recursive locking detected` through `bc_expand_read_folio()`,
+    `nfs_read_folio()`, `filemap_fault()`. It fails 3 of 3 on the original tree. The amplification is
+    asserted in `bcachefs` (a normal-kernel suite, since the lockdep kernel is slow): 16384 random 4 KiB mmap
+    faults over a cold 64 MiB file must cost fewer than 4000 service reads and a waste ratio under 5, and
+    `rf_expanded` must move. On the tree with the hook deleted it fails (16384 service reads, waste ratio
+    63.0); with the fault handler it passes (258 reads, ratio 0.008, `rf_expanded` +256).
+
+54. **[VERIFIED] The btrfs control backend described the whole stored frame as the live range,
+    so a client decoded OLD bytes after a mid-file overwrite, a truncate or an append.** Pre-existing
+    (it fails identically on the patches before the block-granular change). `btrfs_encoded_extent_read()`
+    answered `unit_len = args.unencoded_len` - the extent's whole plaintext as it was written - with
+    `plain_offset = 0`, as though every byte of the frame were live. A later write into the middle of an
+    extent trims the extent *map* and leaves the frame, so for the overwritten range the peer took the
+    frame's old bytes as the file's while the server (reading through btrfs) returned the new ones; after
+    a truncate down and up it took bytes the file had lost; after an append onto a tail it took the tail's
+    zeros. The descriptor's contract (`include/linux/encoded_extent.h`, and what the bcachefs backend does)
+    is the live range and where it starts inside the frame. btrfs's own read already computes exactly that:
+    the request offset, `args.len` (the mapped extent's end, clipped to i_size) and
+    `args.unencoded_offset`. The fix is those three, for READ and for PROBE (extent map start/len/offset).
+
+    The control suite had none of these shapes (whole units written once). `nix/tests/btrfs.nix` now
+    checks 17 files - tails of 1, 100, 4095, 4097 and MiB+1000 bytes, a block overwritten in the middle
+    of an extent by each of the layout, the MDS and the server, longer files overwritten in several
+    places, truncate up after a tail, truncate down and up, appends onto a tail - against a model through
+    three readers (the server's own, the client through the layout, the client through an NFSv3 mount of
+    the same export). On the previous patch (`eef3639`) it fails on mid-long, mid-ends, truncate down then
+    up (the old bytes, `D`, where zeros are expected) and append (zeros where the appended bytes are);
+    on `b665323`'s patch it fails the same shapes *and* every tail (a 1-byte file is 4096 bytes: that
+    patch stored sector-granular frames, so the block-granular change fixed those). On the fix: see the
+    run counts in the report. Two things the shapes taught: a single 4 KiB overwrite compresses to
+    nothing, is stored uncompressed, is refused by the service and sends the whole request to the MDS - so
+    the shape that exercises the descriptor needs an overwrite of two or more blocks, and the test says so;
+    and a read through the layout of a file that has a hole in it goes to the MDS as a whole request.
+
+55. **[VERIFIED] A forged WRITE to a filesystem that is not served could take the server's kernel
+    down.** The READ procedure refused a filesystem whose `unit_max()` is 0 ("cannot be served"); the
+    WRITE procedure did not. bcachefs formatted with `--encoded_extent_max` above what one bio holds
+    (`BIO_MAX_VECS` pages, 1 MiB) has `unit_max()` 0 and is offered no layout, but a forged WRITE of a unit
+    of up to 2 MiB with a frame of more than 1 MiB was stored: the filesystem's own writers never produce
+    such an extent (`bch2_write_bio_alloc()` clamps to `BIO_MAX_VECS` pages) and its read path cannot read
+    one, so the next read of that file - the server's, an MDS read, anyone's - hit `kernel BUG at
+    block/bio.c:61` from `__bch2_read_extent()` -> `bio_alloc_bioset()` -> `bvec_alloc()`. This was
+    suspected to be in the write path's bio allocation; it is not (the write allocates its vectors itself
+    and is fine). Reproduced on the previous kernel with a forged frame of 1.1 MB for a 2 MiB unit on a
+    2 GiB filesystem with 4 MiB buckets (a small device's buckets are smaller than the frame, which the
+    write path refuses before it gets anywhere - the earlier attempts on a 256 MiB filesystem were all
+    `-ENODATA`); the log of that run is the evidence. The fix is in the procedure, so every backend gets
+    it: a filesystem with `unit_max() == 0` is refused with `-EINVAL`, as the read is, and a unit longer
+    than `unit_max()` with `-ENODATA`. `encoded-limits` has the forged-request arm (a control write to a
+    served filesystem is accepted; the same call at the unserved one, large and small, and a forged READ, are
+    refused; the file is unchanged; no kernel complaint). A filesystem at 512-byte blocks has
+    `unit_max() == 0` too, so a forged write there is refused now as well.

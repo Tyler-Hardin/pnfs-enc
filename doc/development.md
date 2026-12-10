@@ -85,6 +85,7 @@ nix build .#checks.x86_64-linux.bcachefs-module-c -L    # the module, C-only (fa
 nix build .#checks.x86_64-linux.encoded-limits -L         # quota and ENOSPC at the edges of an encoded write (a boot, not a build)
 nix build .#checks.x86_64-linux.encoded-move -L           # every key a data-service write makes is whole blocks, across a battery of write shapes, then a recompression and an evacuation
 nix build .#checks.x86_64-linux.encoded-tls -L            # a TLS mount is not offered the plaintext data service
+nix build .#checks.x86_64-linux.encoded-lockdep -L        # the client's read path on a lock-validator kernel (a debug build of its own; builds a second kernel)
 PROFILE=gce-local-nvme TEST=bcachefs.nix dev/run-nixos-test.sh
 ```
 

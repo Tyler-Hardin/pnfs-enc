@@ -59,12 +59,15 @@ race-free reproductions of 32 and 33 added to `nix/tests/bcachefs.nix` - but
 the full NixOS VM suite has not been re-run end to end since. Before trusting
 this on anything that matters, run it (`dev/run-nixos-test.sh` /
 `nix flake check`) and confirm `sizeclobber clobber`/`sizeclobber padding`
-pass and the existing suite still does too.
+pass and the existing suite still does too. (`sizeclobber padding` is now the check that the
+tail of a file written by a writer that never read it is built from the request's own bytes and
+zeros - the client's half of the write rule - and asserts the write went through the data service.)
 
 ## Fixed: most of the read-side waste for a sequential reader
 
 See `doc/gotchas.md` 39 for the full account. `bc_readahead_expand()` and
-`bc_expand_read_folio()` widen a readahead window or a single-folio read to
+`bc_expand_read_folio()` (moved: it took `invalidate_lock` recursively, gotcha 53; the fault-path
+expansion is `bc_expand_fault()`, called from `nfs_vm_fault()`) widen a readahead window or a single-folio read to
 an actual unit boundary (not just a unit-sized count, which `pg_units`
 already gave it) - which is what a sequential reader's `ds_read_wasted`
 figure (#27/#28, ~68% on the deployment-shaped bed) mostly turns out to be:
@@ -86,7 +89,7 @@ usual this time.
 cut exists in the write path's `pg_test` too (still `pnfs_generic_pg_test`,
 unmodified) and was deliberately left alone to keep the read measurement
 uncontaminated - see the commit. `MADV_SEQUENTIAL` on the mmap side is not
-required for correctness (`bc_expand_read_folio()` covers the un-hinted
+required for correctness (the folio hook that covered the un-hinted
 case) but is still the cheaper, more predictable path where the application
 can use it. And `pnfs_waste.sh` against a real workload, not `seqread.c`
 against a synthetic one, is still the way to know what a given deployment
@@ -100,10 +103,13 @@ The prioritised list is in [`doc/release-review.md`](doc/release-review.md) (wha
 before a release, what to simplify after, and the Rust question). What it leaves open:
 
 - **Lift the block-size < page-size mitigation?** The wrong tail at 512-byte blocks (gotcha 49)
-  was the client's page-unaligned unit buffer and is fixed; with the mitigation bypassed, 0 of 91
-  files were wrong against 59 of 70 before. What is left is a decision and a test run: remove the
-  `if` in `bch2_encoded_extent_unit_max()`, turn `encoded-limits`' "no layout at 512" arm into
-  "full service at 512", and run both suites on a 512-byte format.
+  was the client's page-unaligned unit buffer and is fixed; with the mitigation bypassed the
+  adversarial pass measured 0 of 228 files wrong against 54 of 228 with the old slab allocation
+  (19 shapes x 12 repeats x 2 modes). **Decision: the mitigation stays** (no layout for blocks
+  smaller than a page); what lifting it needs is a test run: remove the `if` in
+  `bch2_encoded_extent_unit_max()`, turn `encoded-limits`' "no layout at 512" arm into "full
+  service at 512", and run both suites on a 512-byte format. A forged WRITE to such a filesystem is
+  refused too since the data service refuses any filesystem with `unit_max() == 0` (gotcha 55).
 - **The bcachefs half is pinned to v1.39.7 and moving past it is a Rust port.** Upstream's
   `master` has no C left in `fs/` and no C-only build; every upstream file the fork edits is
   gone. Switch criteria and the cost are in `doc/release-review.md` section 4.
@@ -116,15 +122,42 @@ before a release, what to simplify after, and the Rust question). What it leaves
 - **The userspace tools.** Reconcile's predicate is shared between the module and the tools; the
   fork no longer changes it (gotcha 52), so the stock tools agree with the module again. The flake
   still builds the tools from the patched tree.
-- **The btrfs control backend reads stale bytes after a mid-file overwrite of a larger extent.**
-  Its read descriptor claims the whole old blob. Pre-existing (the old patches fail the same
-  scratch test); it matters only for the control backend, not for bcachefs. The btrfs suite
-  also writes whole units only, so it does not exercise the btrfs tail path (a test is needed).
+- **Done: the btrfs control backend's read descriptor** (gotcha 54): it described the whole stored
+  frame as live, so a client decoded old bytes after a mid-file overwrite, a truncate or an append.
+  Fixed, and `nix/tests/btrfs.nix` now has the shapes (tails, mid-extent overwrites by each writer,
+  truncates, appends) against three readers.
 - **Parked work was deleted, not lost.** The sibling branches (`pool-hot-path`,
   `promote-on-write`, `nix-emulation-bed`, `promote-durability0`, `fix-rate-shaping`), the
   `.worktrees/` checkouts and the older `backup/*` refs were archived as git bundles in
   `~/.cache/pnfs-archive-2026-12-09/` (`top`, `linux`, `bcachefs-tools`; `git bundle verify`
   passes) and removed. They were on the 6.18.50 / v1.39.6 bases; restoring one is a rebase.
+
+### Decisions and open items from the second adversarial pass (2026-12-10)
+
+Done, each with a test that fails without it and passes with it (numbers in the commits and
+`doc/gotchas.md` 53-55): the client's recursive `invalidate_lock` (`encoded-lockdep`, a new check
+on a lock-validator kernel; the `->read_folio` expansion hook is gone, and its job - a random mmap
+fault gets the whole unit - is done from `nfs_vm_fault()` before the lock is taken; `bcachefs` asserts it); the btrfs read
+descriptor (`btrfs`); the i_rwsem choice in the data service's write (`encoded-move` races two
+tail writes into one block and fails both with no lock and with the shared lock always); a forged
+WRITE to a filesystem the service does not serve, which could BUG the server when the file was
+next read (`encoded-limits`); stale test code and comments for removed things; the client's
+unchecked sums of the peer's descriptor (hardening, no test: a hostile service is outside the
+threat model).
+
+Decided by the owner, documented, not changed:
+
+- **The data service serves a stored frame whole**, so a peer that can read a file can decode the
+  old bytes outside the live range after an overwrite or a truncate (`doc/security.md`; asserted
+  by `encoded-move` so the document cannot drift).
+- **The service keeps serving a key that is only partly live** (a trimmed key's frame is sent whole).
+- **The zero-fill past a request's end is the peer's word** (`doc/security.md`; asserted).
+- **The block-size < page-size mitigation stays.**
+
+Open, needs a decision:
+
+- **Files written by an earlier build of the fork can hold sector-granular keys** (above): the owner is
+  deciding; nothing was added for it.
 
 ### More tests
 

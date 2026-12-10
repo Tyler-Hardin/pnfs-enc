@@ -554,10 +554,10 @@ index 80563a04e..d73cfa473 100644
  
 diff --git a/fs/encoded_extent.c b/fs/encoded_extent.c
 new file mode 100644
-index 000000000..f9852a681
+index 000000000..404acb119
 --- /dev/null
 +++ b/fs/encoded_extent.c
-@@ -0,0 +1,1445 @@
+@@ -0,0 +1,1450 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Encoded-extent serving for bcachefs.
@@ -1096,10 +1096,13 @@ index 000000000..f9852a681
 + * fs/vfs/fs.c) - correct for truncate/setattr, which hold i_rwsem and the
 + * pagecache block across the whole call, but not here.
 + *
-+ * This path takes neither lock: it only holds bch2_pagecache_block(), which
-+ * keeps a *buffered writer* from re-dirtying the unit's own range underneath
-+ * the invalidation, but does nothing about a buffered write to a *different*
-+ * range of the same file completing concurrently. bcachefs's own buffered
++ * This path does hold i_rwsem - shared, or exclusive for a request that ends
++ * inside a block (bch2_encoded_extent_write()) - and bch2_pagecache_block()
++ * (which keeps a *buffered writer* from re-dirtying the unit's own range
++ * underneath the invalidation), but neither is what makes the btree's size
++ * current. i_rwsem keeps a buffered write that is *in progress* out (those take
++ * it exclusively); it says nothing about the dirty pages a buffered write that
++ * has already finished left in the page cache, and bcachefs's own buffered
 + * write extends the VFS i_size the moment it copies into the page cache
 + * (fs/vfs/buffered.c, well before the btree catches up at writeback), so the
 + * VFS i_size legitimately runs ahead of bi_size whenever there is dirty data
@@ -1706,7 +1709,9 @@ index 000000000..f9852a681
 +	 * unit's frame in a slab object smaller than a page and handed it to the
 +	 * codec as if it were page aligned, so the frame was made of other kernel
 +	 * objects' memory (bc_write_unit_alloc(), fs/nfs/bcachefs_layout.c). With
-+	 * the fix, 512-byte blocks were measured correct (0 of 91 files wrong).
++	 * the fix, 512-byte blocks were measured correct with this check bypassed
++	 * (19 shapes x 12 repeats x 2 modes: 0 of 228 wrong; the old slab
++	 * allocation: 54 of 228).
 +	 * This check is kept until a release decides to lift it, because lifting it
 +	 * is a change to what the service is offered for, not to a bug; bcachefs
 +	 * formats small devices with 512-byte blocks by default, so that is a

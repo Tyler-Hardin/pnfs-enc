@@ -24,6 +24,17 @@ Decisions by the owner, and what has been done since the review below was writte
   removed (archived as bundles under `~/.cache/pnfs-archive-2026-12-09/`).
 - **Declined: a LICENSE** (1.1; private project) and **softening `kernel.nix`'s 6.18 check** (1.3; the
   throw is wanted - other kernels are unsupported).
+- **Done (second adversarial pass, 2026-12-10):** the client's recursive `invalidate_lock`
+  (`encoded-lockdep`, a check that boots a lock-validator kernel; the `->read_folio` expansion hook is
+  moved to the fault handler, where the lock is free - `doc/gotchas.md` 53), the btrfs control backend's read
+  descriptor (54), a forged WRITE to a filesystem that is not served (55: it could BUG the server on the
+  next read of the file), the locking race test (`encoded-move`), stale test code, and the figures in
+  gotchas 49. Each has a test that was shown to fail before and pass after.
+- **Decided by the owner, documented, not changed:** the data service serves a stored frame whole - a
+  reader can decode the old bytes outside the live range after an overwrite or truncate - and keeps
+  serving a partly-live key (`doc/security.md`); the zero-fill past a request's end is the peer's word
+  (`doc/security.md`); **the block-size < page-size mitigation is kept**. The sector-granular-key
+  migration question is still the owner's and nothing was added for it.
 - **Still open from section 1:** drop `CLAUDE.md` from the shipped patch and split the promote
   commits (1.5), the smaller hook reductions (1.6), re-measure the README throughput (1.7, the README
   now says they are unmeasured here), and tag the release (1.9).

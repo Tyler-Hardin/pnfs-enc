@@ -180,6 +180,8 @@ pkgs.testers.nixosTest {
   };
 
   testScript = ''
+    import base64, hashlib
+
     # What machine this run is about. The numbers below are only about that.
     print("bed: profile ${profile} - ${bed.description}")
     print("bed: rtt ${toString bed.rttMs} ms per round trip, "
@@ -608,6 +610,193 @@ pkgs.testers.nixosTest {
     delta = used_after - used_before
     assert delta < 1048576, \
         "4 MiB of zeros grew the Data profile by %d bytes: compression did not take" % delta
+
+    # --- the shapes of file the control never had ---------------------------
+    # Every file above is whole units of one fill, written once. A file's real
+    # life is the rest: a tail that is not a block, a block overwritten in the
+    # middle of an extent that is larger, a truncate up past a tail, an append.
+    # Each of those makes the *reader* describe a part of a stored frame, and
+    # the part is where this backend was wrong: its read answered with the whole
+    # old frame as though all of it were live (doc/gotchas.md 54), so after a
+    # 4 KiB overwrite in the middle of a 128 KiB extent the client decoded the
+    # OLD bytes for the overwritten range while the server read the right ones.
+    #
+    # Every file is compared three ways against a model of what it holds: the
+    # server's own read (what btrfs says is stored), the client through the layout
+    # (the data service's descriptor, decoded by the client's codec), and the
+    # client through an NFSv3 mount of the same export (the MDS, no layout at
+    # all). The writes come from the layout mount - the path under test - and,
+    # where a shape needs it, from the MDS and from the server itself, because
+    # how the frame got trimmed is part of the shape. Failures are collected so
+    # that a run against a broken backend says which shapes broke.
+    MIB = 1048576
+    UNIT = 131072          # BTRFS_MAX_COMPRESSED: one btrfs extent
+    SHDIR = "/srv/export/shapes"
+    server.succeed("mkdir -p %s && chmod 0777 %s" % (SHDIR, SHDIR))
+    client.succeed("mkdir -p /mnt3s")
+    client.wait_until_succeeds(
+        "mount -t nfs -o vers=3,nolock,timeo=20,retrans=2 server:/srv/export /mnt3s",
+        timeout=300)
+    def shape_sha(m, path):
+        return m.succeed("sha256sum %s" % path).split()[0]
+
+    shape_model = {}
+    shape_failures = []
+
+    def shape_fail(shape, msg):
+        shape_failures.append("%s: %s" % (shape, msg))
+        client.log("SHAPE FAIL %s: %s" % (shape, msg))
+
+    def shape_path(via, name):
+        root = {"layout": "/mnt", "mds": "/mnt3s", "server": "/srv/export"}[via]
+        return "%s/shapes/%s" % (root, name)
+
+    def shape_put(via, name, off, n, ch):
+        """Write n bytes of CH at OFF, through VIA ('layout': the pNFS mount;
+        'mds': the NFSv3 mount; 'server': the filesystem itself), flushed."""
+        m = (server if via == "server" else client)
+        m.succeed(
+            "head -c %d /dev/zero | tr '\\000' '%s' | "
+            "dd of=%s bs=%d seek=%d oflag=seek_bytes iflag=fullblock "
+            "conv=notrunc,fsync status=none" % (n, ch, shape_path(via, name), n, off))
+        mdl = shape_model.setdefault(name, bytearray())
+        if len(mdl) < off:
+            mdl.extend(b"\0" * (off - len(mdl)))
+        mdl[off:off + n] = ch.encode() * n
+
+    def shape_trunc(via, name, size):
+        m = (server if via == "server" else client)
+        m.succeed("truncate -s %d %s && sync" % (size, shape_path(via, name)))
+        mdl = shape_model.setdefault(name, bytearray())
+        if size < len(mdl):
+            del mdl[size:]
+        else:
+            mdl.extend(b"\0" * (size - len(mdl)))
+
+    def shape_first_diff(m, path, want):
+        """Where a reader first differs from the model - for the failure
+        message only, read in pieces so no single reply is large."""
+        step = 32768
+        for off in range(0, max(len(want), 1), step):
+            got = base64.b64decode(m.succeed(
+                "dd if=%s bs=%d skip=%d count=1 status=none | base64 -w0" %
+                (path, step, off // step)))
+            exp = want[off:off + step]
+            if got != exp:
+                i = next((j for j in range(min(len(got), len(exp))) if got[j] != exp[j]),
+                         min(len(got), len(exp)))
+                return "first at %d (got %r want %r)" % (off + i, got[i:i + 12], exp[i:i + 12])
+        return "no difference on a re-read"
+
+    def shape_check(shape, name, via_layout=True):
+        want = bytes(shape_model[name])
+        digest = hashlib.sha256(want).hexdigest()
+        sp = shape_path("server", name)
+        server.succeed("sync; echo 3 > /proc/sys/vm/drop_caches")
+        ssize = int(server.succeed("stat -c %%s %s" % sp))
+        if ssize != len(want):
+            shape_fail(shape, "%s: the server says %d bytes, want %d" % (name, ssize, len(want)))
+        if shape_sha(server, sp) != digest:
+            shape_fail(shape, "%s: the server's own read differs from the model: %s" %
+                       (name, shape_first_diff(server, sp, want)))
+        # Cold, so the client has to ask: the layout mount decodes what the data
+        # service describes, and counts it.
+        client.succeed("sync; echo 3 > /proc/sys/vm/drop_caches")
+        r0, e0 = counter("ds_read_ok"), counter("ds_read_err")
+        lp = shape_path("layout", name)
+        csize = int(client.succeed("stat -c %%s %s" % lp))
+        if csize != len(want):
+            shape_fail(shape, "%s: the layout mount says %d bytes, want %d" % (name, csize, len(want)))
+        if shape_sha(client, lp) != digest:
+            shape_fail(shape, "%s: the client's read through the layout differs from the "
+                       "model (the server's own read is %s): %s" %
+                       (name, "right" if shape_sha(server, sp) == digest else "also wrong",
+                        shape_first_diff(client, lp, want)))
+        r1, e1 = counter("ds_read_ok"), counter("ds_read_err")
+        client.log("shape %s %s: layout read served by the data service %d times, %d errors" %
+                   (shape, name, r1 - r0, e1 - e0))
+        if e1 != e0:
+            shape_fail(shape, "%s: the data service reported %d read errors (last status %d)" %
+                       (name, e1 - e0, counter("ds_last_read_err")))
+        if via_layout and r1 == r0:
+            shape_fail(shape, "%s: no read of it was served by the data service - the "
+                       "comparison above did not go through the layout" % name)
+        client.succeed("sync; echo 3 > /proc/sys/vm/drop_caches")
+        mp = shape_path("mds", name)
+        if shape_sha(client, mp) != digest:
+            shape_fail(shape, "%s: the client's read through the MDS differs from the model: %s" %
+                       (name, shape_first_diff(client, mp, want)))
+
+    # 1. tails: a size that is not a block, from one byte to past a megabyte
+    for n in (1, 100, 4095, 4097, MIB + 1000):
+        name = "tail-%d" % n
+        shape_put("layout", name, 0, n, "T")
+        shape_check("tail", name, via_layout=(n > 4096))
+
+    # 2. a block overwritten in the middle of a larger extent - the shape the
+    # descriptor was wrong for - by each of the three writers
+    # (A single block is stored uncompressed - there is nothing to save - which the
+    # service refuses, and a request that reaches it goes to the MDS as a whole, or
+    # first fetches the unit before it, depending on how the client cut the request.
+    # So whether the layout served any read of these is not asserted; the bytes are.)
+    for via in ("layout", "mds", "server"):
+        name = "mid-%s" % via
+        shape_put("layout", name, 0, UNIT, "A")
+        shape_check("mid-extent %s (before)" % via, name)
+        shape_put(via, name, 65536, 4096, "B")
+        shape_check("mid-extent %s" % via, name, via_layout=False)
+    # a block overwritten with data that stays compressible only as part of a
+    # larger run: one block alone is stored uncompressed (nothing to save), which
+    # the service refuses and the whole request then goes to the MDS, so the
+    # overwrite is also made two and four blocks long, which are stored compressed
+    for n in (8192, 16384):
+        name = "mid-%d" % n
+        shape_put("layout", name, 0, UNIT, "A")
+        shape_put("layout", name, 65536, n, "B")
+        shape_check("mid-extent %d bytes" % n, name)
+    # a longer file of several extents, a block overwritten in one of them, one
+    # that straddles two, and an overwrite that is not on a block boundary
+    shape_put("layout", "mid-long", 0, 4 * UNIT, "L")
+    shape_put("layout", "mid-long", 2 * UNIT + 4096, 4096, "M")
+    shape_put("layout", "mid-long", UNIT - 4096, 8192, "N")
+    shape_check("mid-long", "mid-long")
+    shape_put("mds", "mid-long", 3 * UNIT + 100, 5000, "O")
+    shape_check("mid-long unaligned", "mid-long")
+    # the first block, and the last block, of an extent
+    shape_put("layout", "mid-ends", 0, 2 * UNIT, "E")
+    shape_put("layout", "mid-ends", 0, 4096, "F")
+    shape_put("layout", "mid-ends", 2 * UNIT - 4096, 4096, "G")
+    shape_check("mid-ends", "mid-ends")
+
+    # 3. a truncate up past a tail: the extension is zeros, whatever the frame held
+    shape_put("layout", "trunc-up-100", 0, 100, "T")
+    shape_trunc("layout", "trunc-up-100", 100000)
+    # (a hole follows the tail, and a request that reaches a hole goes to the MDS
+    # as a whole: the data is compared through all three readers, but this one
+    # is not asserted to be served by the service)
+    shape_check("truncate up after a tail", "trunc-up-100", via_layout=False)
+    shape_put("layout", "trunc-up-4097", 0, 4097, "T")
+    shape_trunc("layout", "trunc-up-4097", 70000)
+    shape_check("truncate up after a tail", "trunc-up-4097", via_layout=False)
+    # down into an extent and up again: the bytes between must not come back
+    shape_put("layout", "trunc-down-up", 0, UNIT, "D")
+    shape_trunc("layout", "trunc-down-up", 70000)
+    shape_check("truncate down", "trunc-down-up")
+    shape_trunc("layout", "trunc-down-up", 200000)
+    shape_check("truncate down then up", "trunc-down-up", via_layout=False)
+
+    # 4. appends: onto a tail, and past one
+    shape_put("layout", "append", 0, 4097, "a")
+    shape_put("layout", "append", 4097, 5000, "b")
+    shape_put("layout", "append", 9097, UNIT, "c")
+    shape_check("append", "append")
+    shape_put("mds", "append-mds", 0, 100, "m")
+    shape_put("layout", "append-mds", 100, 20000, "n")
+    shape_check("append after an MDS tail", "append-mds")
+
+    client.log("shapes: %d files checked" % len(shape_model))
+    assert not shape_failures, "%d shape failure(s):\n%s" % (
+        len(shape_failures), "\n".join(shape_failures))
 
     # --- a codec the exporting filesystem stores but does not register -----
     # The authority over what is served encoded is the codec table, not the

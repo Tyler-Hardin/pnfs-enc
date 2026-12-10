@@ -35,22 +35,26 @@
  *   <units>  how many such units to settle before the unsynced append.
  *   <tail>   how many further bytes to append without syncing.
  *
- * padding: a sub-sector write needs its sector's other bytes filled from the
- * file's own page cache, because the frame a codec produces is block-sized
- * and the key is sector-granular - and that is only the file's data while the
- * page supplying it is uptodate. NFS does not read-modify-write a partial
- * page unless the file is open for reading too, so an O_WRONLY writer's
- * fresh folio (never read in) is left not uptodate outside the bytes it
- * itself wrote; reading "the rest of the sector" out of it is reading
- * whatever the page happened to hold, not the file's bytes.
+ * padding: the tail of a file written by a writer that never read it. NFS
+ * does not read-modify-write a partial page unless the file is open for
+ * reading too, so an O_WRONLY writer's fresh folio (never read in) is left not
+ * uptodate outside the bytes it itself wrote. The last unit of such a write
+ * ends inside a block, and the client has to build it from the request's own
+ * bytes and zeros - the rest of the block is the file's only at or past the end
+ * of the file (doc/design.md, "The write rule") - and not from whatever the
+ * page happened to hold. (It used to be a different hazard: a key that ended at
+ * a sector had its other sectors' bytes padded from that page, which was the
+ * file's data only while the page was uptodate. No such key is made now, but
+ * the shape is the same one and is still the way to find a client that builds
+ * a frame from a page it did not read.)
  *
  * Reproduced without any race by never giving the writer a reason to have
- * the page cached and uptodate: open, write a sector-misaligned length,
+ * the page cached and uptodate: open, write a length that is not a block,
  * close - an append, not an overwrite, so there is nothing of the file's own
  * for this process to have read first - then read the file back through a
  * second path (a second mount, so a second client's page cache) and check
- * that the bytes before the misaligned tail are exactly what was written and
- * not some other value.
+ * that every byte is exactly what was written and the file is the length
+ * written.
  *
  *     sizeclobber padding <path> <len> [readpath]
  *
@@ -251,9 +255,9 @@ static int do_padding(const char *path, const char *rpath, size_t len)
 
 	/*
 	 * O_WRONLY, and a fresh file: there is nothing cached, nothing this
-	 * process could have read in, so the only way this write's unit gets
-	 * its sector-tail bytes right is if the driver declined to pad them
-	 * from an un-uptodate page at all.
+	 * process could have read in, so the only way this write's last block
+	 * comes out right is if the driver builds it from the request's own
+	 * bytes and zeros rather than from the page.
 	 */
 	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0) {

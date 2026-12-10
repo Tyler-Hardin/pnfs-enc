@@ -96,6 +96,7 @@
           encodedLimits = import ./nix/tests/encoded-limits.nix { inherit pkgs src; lib = pkgs.lib; };
           encodedMove = import ./nix/tests/encoded-move.nix { inherit pkgs src; lib = pkgs.lib; };
           encodedTls = import ./nix/tests/encoded-tls.nix { inherit pkgs src; lib = pkgs.lib; };
+          encodedMmap = import ./nix/tests/encoded-mmap.nix { inherit pkgs src; lib = pkgs.lib; };
 
           # `<suite>.<node>` -> the kernel that node boots.
           bootedBy = suite: test:
@@ -148,6 +149,19 @@
           # A mount that asked for transport security is not offered the plaintext
           # data service: a TLS mount and a plain one, the same bytes through each.
           encoded-tls = encodedTls;
+          # A file whose size ends inside a block, through read(2) and mmap(2), on the
+          # client (the data service) and the server: the tail is there and right, the
+          # bytes past EOF in the last page are zero, junk stored there never reaches
+          # the file, and extending or truncating leaves zeros where zeros belong.
+          encoded-mmap = encodedMmap;
+          # The client's read path under the kernel's lock validator (PROVE_LOCKING,
+          # atomic-sleep and hung-task detection; the `lockdep` variant of
+          # nix/kernel.nix, a debug build nothing else boots): fsx through mmap on
+          # two clients, a reader faulting through a file the server punches holes
+          # in, a sequential mmap reader. Fails on any lockdep report, WARN, BUG or
+          # hung task in any machine's dmesg (doc/gotchas.md 53).
+          encoded-lockdep =
+            import ./nix/tests/encoded-lockdep.nix { inherit pkgs src; lib = pkgs.lib; };
           bcachefs-module-c = import ./nix/checks/bcachefs-module-c.nix { inherit pkgs src; };
           bcachefs-module-rust = import ./nix/checks/bcachefs-module-rust.nix { inherit pkgs src; };
 
@@ -163,7 +177,8 @@
               bootedBy "bcachefs" bcachefsSuite
               // bootedBy "encoded-limits" encodedLimits
               // bootedBy "encoded-move" encodedMove
-              // bootedBy "encoded-tls" encodedTls;
+              // bootedBy "encoded-tls" encodedTls
+              // bootedBy "encoded-mmap" encodedMmap;
           };
 
           # The NixOS modules evaluate (server with an export, client with a

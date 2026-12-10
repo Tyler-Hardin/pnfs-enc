@@ -263,7 +263,8 @@ static void usage(void)
 		"  -u <uid> -g <gid>  AUTH_UNIX credentials (default 0:0)\n"
 		"  -a unix|null       auth flavor (default unix)\n"
 		"  -o <offset> -l <len>  request offset and length (default 0 / 1 MiB)\n"
-		"  -s <stable>  how durable a WRITE must be: 0 unstable, 1 data, 2 file\n");
+		"  -s <stable>  how durable a WRITE must be: 0 unstable, 1 data, 2 file\n"
+		"  -O <file>  READ: write the payload the service sent to this file\n");
 }
 
 int main(int argc, char **argv)
@@ -273,7 +274,7 @@ int main(int argc, char **argv)
 	struct sockaddr_in sin;
 	struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
 	struct ds_addr addr = {};
-	const char *hex = NULL, *subst = NULL, *fid_hex = NULL;
+	const char *hex = NULL, *subst = NULL, *fid_hex = NULL, *payload_out = NULL;
 	const char *host, *portstr, *op;
 	unsigned char raw[MAX_FH], forged[4 + 24 + MAX_FH];
 	u_int raw_len = 0, forged_len, prefix;
@@ -285,7 +286,7 @@ int main(int argc, char **argv)
 	CLIENT *clnt;
 	int fd = RPC_ANYSOCK, c, rc;
 
-	while ((c = getopt(argc, argv, "f:t:F:y:u:g:a:o:l:s:")) != -1) {
+	while ((c = getopt(argc, argv, "f:t:F:y:u:g:a:o:l:s:O:")) != -1) {
 		switch (c) {
 		case 'f': hex = optarg; break;
 		case 't': subst = optarg; break;
@@ -297,6 +298,7 @@ int main(int argc, char **argv)
 		case 'o': offset = strtoull(optarg, NULL, 0); break;
 		case 'l': len = strtoull(optarg, NULL, 0); break;
 		case 's': stable = atoi(optarg); break;
+		case 'O': payload_out = optarg; break;
 		default: usage(); return 2;
 		}
 	}
@@ -435,10 +437,24 @@ int main(int argc, char **argv)
 			clnt_destroy(clnt);
 			return 1;
 		}
-		printf("status=%d unit_len=%llu payload_len=%u codec=%u\n",
+		printf("status=%d unit_offset=%llu unit_len=%llu plain_offset=%llu "
+		       "payload_len=%u codec=%u\n",
 		       reply.reply.status,
+		       (unsigned long long)reply.reply.unit_offset,
 		       (unsigned long long)reply.reply.unit_len,
+		       (unsigned long long)reply.reply.plain_offset,
 		       reply.payload_len, reply.reply.codec);
+		if (payload_out && reply.reply.status == 0 && reply.payload) {
+			FILE *out = fopen(payload_out, "wb");
+
+			if (!out || fwrite(reply.payload, 1, reply.payload_len, out) !=
+				    reply.payload_len) {
+				fprintf(stderr, "dsforge: cannot write %s\n", payload_out);
+				clnt_destroy(clnt);
+				return 1;
+			}
+			fclose(out);
+		}
 		free(reply.payload);
 	} else if (!strcmp(op, "write")) {
 		/*

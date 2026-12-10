@@ -86,6 +86,19 @@ let
     '';
   };
 
+  # Writes a file and keeps it open (see holdwrite.c): the only writer whose last
+  # write is the background flusher's and not a close's.
+  holdwrite = pkgs.stdenv.mkDerivation {
+    name = "holdwrite";
+    dontUnpack = true;
+    buildPhase = ''
+      $CC -O2 -Wall -o holdwrite ${../holdwrite.c}
+    '';
+    installPhase = ''
+      install -Dm755 holdwrite $out/bin/holdwrite
+    '';
+  };
+
   # A large file written through mmap for as long as it is asked for (see
   # mmapwrite.c): the load the deployment's real jobs put on a mount, and what
   # a small write/close/read-back needs around it to go wrong.
@@ -102,11 +115,14 @@ let
 
   # Two deterministic regressions (see sizeclobber.c): an encoded write's size
   # update clobbering the VFS i_size back down underneath a dirty, unsynced
-  # tail from an earlier write (`clobber`), and a sub-sector write padding
-  # itself from a page that was never read in and so is not uptodate
-  # (`padding`). Both are single-process sequences with no race window to
-  # lose, unlike the interleaved-writer shape closeopen.c's chunked/twophase
-  # arms need to catch the same class of bug statistically.
+  # tail from an earlier write (`clobber`), and the tail of a file whose writer
+  # never read it, which the client has to build from the request's own bytes
+  # and zeros and not from a page that is not uptodate (`padding`; the name is
+  # from when the client padded a unit out of the page cache - it no longer
+  # does, doc/design.md "The write rule"). Both are single-process sequences
+  # with no race window to lose, unlike the interleaved-writer shape
+  # closeopen.c's chunked/twophase arms need to catch the same class of bug
+  # statistically.
   sizeclobber = pkgs.stdenv.mkDerivation {
     name = "sizeclobber";
     dontUnpack = true;
@@ -153,7 +169,7 @@ let
     # it needs the module only as a codec provider, and loading it on demand
     # when a layout names "bcachefs-zstd" is itself being tested.
     boot.extraModulePackages = [ bcachefsModule ];
-    environment.systemPackages = [ pkgs.nfs-utils bcachefsTools dsprobe closeopen randwr mmapwrite sizeclobber seqread pkgs.nftables pkgs.fio
+    environment.systemPackages = [ pkgs.nfs-utils bcachefsTools dsprobe closeopen randwr mmapwrite holdwrite sizeclobber seqread pkgs.nftables pkgs.fio
       # fsx is not in the xfstests package's bin/, and it is the whole reason
       # for having it: random reads, writes, overwrites and truncates with
       # every read verified, and -f dropping the cache after each operation so
@@ -991,7 +1007,14 @@ pkgs.testers.nixosTest {
     stable0, filesync0 = counter("ds_write_stable"), counter("ds_write_file_sync")
     srv_unstable0 = ds_counter("write_unstable")
     wok_before_flush = counter("ds_write_ok")
-    client.succeed("dd if=/dev/zero of=/mnt/unstable.bin bs=1M count=4 2>/dev/null")
+    # holdwrite, not dd: dd's exit is a close, a close flushes the file synchronously,
+    # and that flush writes whatever the background flusher had not reached yet as
+    # FILE_SYNC - so with dd this arm was a race between dd's exit and a 10 ms timer,
+    # lost under load (the ds_last_committed wait timing out at 60 s). holdwrite
+    # leaves the file open, so only the flusher ever writes it.
+    client.succeed("rm -f /tmp/holdwrite.out; "
+                   "nohup holdwrite /mnt/unstable.bin 4194304 > /tmp/holdwrite.out 2>&1 &")
+    client.wait_until_succeeds("grep -q written /tmp/holdwrite.out", timeout=120)
     # Nothing syncs here: the kernel's own flusher sends it, which is the shape
     # that asks for nothing. Two things say it got there - the data service saw
     # the writes, and the file reached its full size on the server, the second
@@ -1030,6 +1053,9 @@ pkgs.testers.nixosTest {
     client.succeed("sync -d /mnt/unstable.bin")
     assert counter("ds_write_ok") == wok_committed, \
         "a commit redirtied and rewrote pages: the write verifier did not match"
+    # Release the writer: from here (b) wants a quiet file, and its exit flushes nothing
+    # (there is nothing dirty), so it cannot move the counters (b) snapshots.
+    client.succeed("pkill holdwrite; sleep 1; ! pgrep holdwrite")
 
     # (b) an fsync-driven writeback: the service is asked to sync, and does.
     # Three things have to line up for the client to ask at all. The mount is
@@ -2172,8 +2198,11 @@ pkgs.testers.nixosTest {
 
         # The two regressions sizeclobber.c reproduces without any race (see
         # that file's own comment): an encoded write's size update clobbering
-        # a dirty, unsynced tail back down to the last settled size, and a
-        # sub-sector write padding itself from a page it never read in. Each
+        # a dirty, unsynced tail back down to the last settled size, and the
+        # tail of a file written by a writer that never read it - a length
+        # that is not a block, from a page that is not uptodate - which the
+        # client must store as the request's own bytes and zeros and nothing
+        # of the page's other contents (doc/design.md, "The write rule"). Each
         # is a single deterministic sequence, unlike chunked/twophase above,
         # which lean on a flusher's timing to hit the same class of bug
         # statistically - these are the targeted regression tests for the
@@ -2196,19 +2225,35 @@ pkgs.testers.nixosTest {
                 wokC0, wokC1)
 
         # 155655 = 152135 + 7520: an arbitrary length that is not a multiple
-        # of 512 (the guard inside sizeclobber.c insists on this), read back
-        # through the second mount so a client-cache-served read cannot hide
-        # a server-side padding bug the way it hid the clobber above (which
-        # reads back through the same mount on purpose: the clobbered size is
-        # wrong everywhere, including locally, which is the point).
+        # of a block (the guard inside sizeclobber.c insists on a multiple of
+        # 512 being avoided), written whole from an O_WRONLY open - one request
+        # from offset 0 that ends inside a block at the end of the file, the
+        # shape the data service stores as a key reaching to the block's end
+        # with zeros - and read back through the second mount so a
+        # client-cache-served read cannot hide a bad tail the way it hid the
+        # clobber above (which reads back through the same mount on purpose:
+        # the clobbered size is wrong everywhere, including locally, which is
+        # the point). What it guards is the client's half of the write rule:
+        # the unit is built from the request's own bytes with the rest of the
+        # last block zero, never from whatever the page held (gotchas 33, 49,
+        # 52). The write has to have gone through the data service, or it
+        # tested the MDS.
+        wokP0, ndP0 = dcnt("ds_write_ok"), dcnt("ds_write_not_encoded")
         rcSP, outSP = server.execute(
             "timeout 60 sizeclobber padding /mnt/self/sp.bin 155655 "
             "/mnt/selfb/sp.bin 2>&1")
-        server.log("same-host sizeclobber padding: rc=%d %s" %
-                   (rcSP, outSP.strip()))
+        wokP1, ndP1 = dcnt("ds_write_ok"), dcnt("ds_write_not_encoded")
+        server.log("same-host sizeclobber padding: rc=%d ds_write_ok %d->%d "
+                   "not_encoded %d->%d: %s" %
+                   (rcSP, wokP0, wokP1, ndP0, ndP1, outSP.strip()))
         assert rcSP == 0, (
-            "sizeclobber padding failed (sub-sector write read back wrong - "
-            "see bc_write_padding_uptodate()): %s" % outSP.strip())
+            "sizeclobber padding failed (a tail written by a writer that never "
+            "read the file read back wrong - the client built the last block "
+            "from something other than the request's bytes and zeros): %s" %
+            outSP.strip())
+        assert wokP1 > wokP0, \
+            "sizeclobber padding: no encoded write was served (ds_write_ok %d->%d)" % (
+                wokP0, wokP1)
 
         # The read-side waste measurement itself: bc_readahead_expand()
         # (trailing-edge readahead_expand() to a unit boundary) and
@@ -2234,22 +2279,19 @@ pkgs.testers.nixosTest {
         wb0, wo0 = dcnt("ds_read_bytes"), dcnt("ds_read_wasted")
         ok0 = dcnt("ds_read_ok")
         ra0, rae0 = dcnt("ra_calls"), dcnt("ra_expanded")
-        rf0, rfe0 = dcnt("rf_calls"), dcnt("rf_expanded")
         rcML, outML = server.execute(
             "timeout 60 seqread mmap /mnt/selfb/seqlarge.bin %d 2>&1" % seqlarge_size)
         wb1, wo1 = dcnt("ds_read_bytes"), dcnt("ds_read_wasted")
         ok1 = dcnt("ds_read_ok")
         ra1, rae1 = dcnt("ra_calls"), dcnt("ra_expanded")
-        rf1, rfe1 = dcnt("rf_calls"), dcnt("rf_expanded")
         d_bytes, d_wasted = wb1 - wb0, wo1 - wo0
         server.log("same-host seqread mmap: rc=%d ds_read_ok %d->%d "
                    "bytes +%d wasted +%d ratio=%s: %s" %
                    (rcML, ok0, ok1, d_bytes, d_wasted,
                     ("%.4f" % (d_wasted / d_bytes)) if d_bytes > 0 else "n/a",
                     outML.strip()))
-        server.log("same-host seqread mmap: ra_calls +%d ra_expanded +%d "
-                   "rf_calls +%d rf_expanded +%d" %
-                   (ra1 - ra0, rae1 - rae0, rf1 - rf0, rfe1 - rfe0))
+        server.log("same-host seqread mmap: ra_calls +%d ra_expanded +%d" %
+                   (ra1 - ra0, rae1 - rae0))
         assert rcML == 0, "seqread mmap failed or found wrong bytes: %s" % outML.strip()
         assert ok1 > ok0, "seqread mmap: no encoded read was served (ds_read_ok %d->%d)" % (ok0, ok1)
         assert d_bytes > 0, "seqread mmap: ds_read_bytes did not move - nothing was measured"
@@ -2284,7 +2326,50 @@ pkgs.testers.nixosTest {
                 "seqread small: waste ratio %.4f is not near zero (bytes +%d wasted +%d)" %
                 (d_wasted_s / d_bytes_s, d_bytes_s, d_wasted_s))
 
-        server.succeed("rm -f /mnt/self/seqlarge.bin /mnt/self/seqsmall.*")
+        # Random access through mmap, the shape the two arms above are not: mm
+        # gives a mapping that misses more than it hits no read-around, so each
+        # fault arrives as a single page and, on a layout whose backend charges a
+        # whole unit for it, costs the unit. 16384 random 4 KiB faults over a 64
+        # MiB file are 16384 service reads and ~60 times the bytes the file has
+        # without the fault-path expansion (bc_expand_fault(), doc/gotchas.md 53),
+        # and ~760 reads and twice the bytes with it: a fetch of the unit the first
+        # fault is in, so the rest of the unit's faults are cache hits. The bounds
+        # leave a wide margin both ways. rf_expanded has to move too, or the shape
+        # reached nothing this is about and the counts mean nothing.
+        server.succeed("seqread write /mnt/self/randmm.bin 67108864")
+        server.succeed("sync; echo 3 > /proc/sys/vm/drop_caches")
+        wb4, wo4, ok4 = dcnt("ds_read_bytes"), dcnt("ds_read_wasted"), dcnt("ds_read_ok")
+        # (read tolerantly: a kernel without the fault-path expansion has no such
+        # counter, and the arm should then fail on what it measures, below)
+        def rf_expanded():
+            rc, out = server.execute("cat /sys/kernel/debug/pnfs_bcachefs/rf_expanded")
+            return int(out) if rc == 0 else 0
+        rfe4 = rf_expanded()
+        rcRM, outRM = server.execute(
+            "timeout 300 fio --name=rm --filename=/mnt/selfb/randmm.bin "
+            "--ioengine=mmap --rw=randread --bs=4k --size=64M --number_ios=16384 "
+            "--direct=0 --randseed=7 --output-format=terse 2>&1 | tail -2")
+        wb5, wo5, ok5 = dcnt("ds_read_bytes"), dcnt("ds_read_wasted"), dcnt("ds_read_ok")
+        rfe5 = rf_expanded()
+        d_bytes_r, d_wasted_r, d_reads_r = wb5 - wb4, wo5 - wo4, ok5 - ok4
+        server.log("same-host random mmap 4k x 16384 over 64 MiB: rc=%d service reads %d "
+                   "bytes +%d wasted +%d ratio=%s rf_expanded +%d: %s" %
+                   (rcRM, d_reads_r, d_bytes_r, d_wasted_r,
+                    ("%.3f" % (d_wasted_r / d_bytes_r)) if d_bytes_r > 0 else "n/a",
+                    rfe5 - rfe4, outRM.strip()[:120]))
+        assert rcRM == 0, "random mmap read failed: %s" % outRM.strip()
+        assert d_bytes_r > 0 and d_reads_r > 0, \
+            "random mmap read: the service served nothing (bytes +%d reads +%d)" % (d_bytes_r, d_reads_r)
+        assert d_wasted_r < d_bytes_r * 5, (
+            "random mmap read amplified: waste ratio %.2f (bytes +%d wasted +%d) - each "
+            "fault is paying a whole unit (bc_expand_fault())" %
+            (d_wasted_r / d_bytes_r, d_bytes_r, d_wasted_r))
+        assert d_reads_r < 4000, (
+            "random mmap read amplified: %d service reads for 16384 faults over 256 units" % d_reads_r)
+        assert rfe5 > rfe4, \
+            "random mmap read: the fault-path expansion never ran (rf_expanded %d->%d)" % (rfe4, rfe5)
+
+        server.succeed("rm -f /mnt/self/seqlarge.bin /mnt/self/seqsmall.* /mnt/self/randmm.bin")
 
         # The deployment's failing shape, at the deployment's size: an ~81MB
         # file written the way the application writes it - kilobyte chunks with
