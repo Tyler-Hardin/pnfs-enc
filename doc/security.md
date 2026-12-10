@@ -33,13 +33,29 @@ The data service does not invent authorization; it uses nfsd's own.
 - `NFSD_MAY_NOT_BREAK_LEASE` is used, for the same reason nfsd's COMMIT uses it:
   the writer reaches the file through the MDS first, and that open is what
   breaks the delegation. It is not a coherence hole.
-- A mount that is not AUTH_UNIX is offered no layout rather than a downgrade, so
-  a `sec=krb5` export behaves as ordinary NFS. The data service's own RPC client
-  is created with the mount's credentials.
-- A mount that asked for transport security (`xprtsec=tls` or `mtls`) is offered
-  no layout either: the data service has no TLS of its own, and a layout would
-  send the file's data in the clear beside a connection that was made
-  encrypted. Such a mount behaves as ordinary NFS, on the TLS session.
+- **RPCSEC_GSS (`sec=krb5*`) is not supported and there is no plan to add it.** An
+  export of a filesystem that offers the encoded layout, with the `pnfs` flag, that names
+  a GSS flavour among its `sec=` options is **refused when it is loaded**: nfsd logs
+  `refusing to export <path> with pnfs: the encoded-extent layout does not support
+  RPCSEC_GSS`, and the export is not installed (it shows as a negative entry in
+  `/proc/net/rpc/nfsd.export/content`). Drop `pnfs` or the GSS flavours. The refusal
+  happens when `mountd` installs the export, on the first mount, not at `exportfs` time;
+  and a child export nested under a `crossmnt` parent falls back to the parent's options,
+  so check the log. Only filesystems with an encoded-extent backend are affected; a pnfs
+  export of anything else with `sec=krb5` is untouched.
+- An export that names no flavours accepts whatever the client sends; a GSS caller there
+  is declined a layout (`NFS4ERR_LAYOUTUNAVAILABLE`) and carries on over the MDS, which
+  does speak GSS. The data service's own RPC client is created with the mount's
+  credentials.
+- **A mount that asked for transport security (`xprtsec=tls` or `mtls`) is offered no
+  layout either.** The data service has no TLS of its own, and a layout would send the
+  file's data in the clear beside a connection that was made encrypted. Such a mount is
+  ordinary NFS, on the TLS session, at full speed (`encoded-tls`).
+- **A filesystem with blocks smaller than a page is not served** (`unit_max` 0, so no
+  layout is offered; the module says why once). At 512-byte blocks the stored tail of a file
+  written through the data service has been seen to be wrong and the cause is not known
+  (`doc/gotchas.md` 49). `bcachefs format` picks 512 for small devices; pass
+  `--block_size=4096`.
 
 ## What the filesystem half guarantees
 

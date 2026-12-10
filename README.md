@@ -114,10 +114,13 @@ cannot do because the service is deliberately not registered with rpcbind.
 - **It is a trusted-network service.** The data service listens on its own port
   with no transport security of its own; anyone who can reach that port gets
   what the exports resolve. Put it behind the same boundary as nfsd.
-- **AUTH_UNIX and no TLS.** A kerberos mount, and a mount with `xprtsec=tls` or
-  `mtls`, is offered no layout and behaves as ordinary NFS. This is deliberate:
-  the alternative was serving a `sec=krb5` export over AUTH_UNIX, or a TLS
-  mount's file data over a plaintext side channel.
+- **AUTH_UNIX and no TLS, no kerberos.** A mount with `xprtsec=tls` or `mtls` is offered no
+  layout and is ordinary NFS. An export with `pnfs` and a `sec=krb5*` flavour is refused
+  when it is loaded, with a log line saying why (see `doc/security.md`). Both are
+  deliberate: the alternative was serving a secure mount's file data over a plaintext side
+  channel or over AUTH_UNIX.
+- **Format with `--block_size=4096`.** A filesystem with smaller blocks is not served
+  (`bcachefs format` picks 512 for a small device). See `doc/gotchas.md` 49.
 - **Every client needs the patched kernel**, and the bcachefs module has to
   match the kernel it was built against.
 

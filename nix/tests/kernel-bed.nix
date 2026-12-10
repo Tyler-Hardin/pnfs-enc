@@ -91,5 +91,16 @@ let
     rust = true;
   };
 
+  # The userspace that goes with that module: mkfs, fsck, `reconcile status`. It
+  # has to come from the same patched tree. The reconcile logic is shared between
+  # the module and the tools, and the fork changes it (a key that is not whole
+  # blocks is not recompressed), so the stock tools disagree with the module about
+  # what a reconcile entry should say and `fsck` calls the module's entries wrong.
+  # nixpkgs' own patch for linux-headers 7.3 is upstream commit adef3bf68, which
+  # the fork carries, so it is not applied twice.
+  bcachefsTools = pkgs.bcachefs-tools.overrideAttrs (_: {
+    inherit src;
+    patches = [ ];
+  });
 in
-{ inherit patchedKernel linuxPackages bcachefsModule; }
+{ inherit patchedKernel linuxPackages bcachefsModule bcachefsTools; }

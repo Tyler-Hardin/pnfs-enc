@@ -35,11 +35,13 @@ dev/mkpatch-tools.sh    # bcachefs-tools/ -> nix/patches/bcachefs-tools.patch
 dev/mkpatch.sh --check  # exit 1 if the patch is out of date
 ```
 
-`mkpatch.sh` is `git diff --no-abbrev baseline` over an explicit file list -
-`--no-abbrev` so the patch bytes do not change as the repository grows, and the
-file list because a new file has to be added there, which is the reminder that
-the patch's coverage is a decision. `CHECKOUTS` records the child revisions a
-commit's artifacts belong with; the pre-commit hook regenerates it.
+`mkpatch.sh` is `git diff --no-abbrev baseline` over the whole tree - `--no-abbrev`
+so the patch bytes do not change as the repository grows - with no list of files.
+There used to be one, and it was wrong three times (gotchas 40 and 50); a tree
+diff has nothing to keep in step. The one thing it cannot see is a new file that
+is not tracked, so the script refuses to run while there is one. `CHECKOUTS`
+records the child revisions a commit's artifacts belong with; the pre-commit hook
+regenerates it.
 
 A kernel edit that has not been through `mkpatch.sh` is invisible to the tests:
 they would build the previous kernel and pass. `run-nixos-test.sh` warns when

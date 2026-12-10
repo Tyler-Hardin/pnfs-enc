@@ -1209,7 +1209,7 @@ index 000000000..d99b7c85d
 +}
 +EXPORT_SYMBOL_GPL(encoded_extent_zstd_frame_size);
 diff --git a/fs/nfs/Kconfig b/fs/nfs/Kconfig
-index 07932ce92..31bd0b59a 100644
+index 07932ce92..f59a761a1 100644
 --- a/fs/nfs/Kconfig
 +++ b/fs/nfs/Kconfig
 @@ -130,6 +130,20 @@ config PNFS_FLEXFILE_LAYOUT
@@ -1218,7 +1218,7 @@ index 07932ce92..31bd0b59a 100644
  
 +config PNFS_BCACHEFS_LAYOUT
 +	bool "pNFS client support for bcachefs encoded-extent layouts"
-+	depends on NFS_V4
++	depends on NFS_V4_1
 +	select ENCODED_EXTENT_CODECS
 +	help
 +	  This enables a pNFS layout driver whose data path moves bcachefs
@@ -1245,10 +1245,10 @@ index 9fb2f2cac..f58d3f05b 100644
 +nfsv4-$(CONFIG_PNFS_BCACHEFS_LAYOUT) += bcachefs_ds.o
 diff --git a/fs/nfs/bcachefs_ds.c b/fs/nfs/bcachefs_ds.c
 new file mode 100644
-index 000000000..55938ba27
+index 000000000..c8fb657ce
 --- /dev/null
 +++ b/fs/nfs/bcachefs_ds.c
-@@ -0,0 +1,786 @@
+@@ -0,0 +1,797 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * The client side of the encoded-extent data service.
@@ -1996,13 +1996,24 @@ index 000000000..55938ba27
 +	}
 +
 +	call = kzalloc(sizeof(*call), GFP_NOFS);
-+	if (!call)
++	if (!call) {
++		/* On any return the caller expects ->release to have run. */
++		if (payload->release)
++			payload->release(payload->ctx);
 +		return -ENOMEM;
++	}
 +
 +	clnt = bc_ds_clnt_get(blh, bl);
 +	if (IS_ERR(clnt)) {
 +		ret = PTR_ERR(clnt);
 +		kfree(call);
++		/*
++		 * Including inside the down window, where this is every write
++		 * for thirty seconds: the unit buffer is the caller's to free
++		 * only through ->release.
++		 */
++		if (payload->release)
++			payload->release(payload->ctx);
 +		return ret;
 +	}
 +
@@ -5067,10 +5078,10 @@ index 55744bb78..343fbf99c 100644
  nfsd-$(CONFIG_NFSD_FLEXFILELAYOUT) += flexfilelayout.o flexfilelayoutxdr.o
 diff --git a/fs/nfsd/bcachefs_layout.c b/fs/nfsd/bcachefs_layout.c
 new file mode 100644
-index 000000000..462b5b01b
+index 000000000..25c79dd93
 --- /dev/null
 +++ b/fs/nfsd/bcachefs_layout.c
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,270 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * pNFS layout type for bcachefs encoded extents: the server side.
@@ -5190,12 +5201,15 @@ index 000000000..462b5b01b
 +
 +	/*
 +	 * The data service authenticates AUTH_NULL/AUTH_UNIX and checks the
-+	 * caller against nfsd's client list; it does not speak RPCSEC_GSS yet.
-+	 * Rather than hand a GSS mount a layout it would then fall back from on
-+	 * every range - or, worse, be tempted to serve over AUTH_UNIX - decline
-+	 * the layout outright: the client uses MDS I/O and the data service is
-+	 * never in the picture for that mount. AUTH_UNIX is the flavor the
-+	 * service both authenticates and authorizes.
++	 * caller against nfsd's client list; it has no RPCSEC_GSS, and there is
++	 * no plan to add one.
++	 *
++	 * An export that names a GSS flavour is refused when it is loaded
++	 * (nfsd4_check_layout_flavors()), so that is not what this is for. It is
++	 * the backstop for an export that names no flavours at all and so accepts
++	 * whatever the client arrives with: a GSS caller there is declined a
++	 * layout - the mount carries on over the MDS, which does speak GSS -
++	 * rather than served over AUTH_UNIX.
 +	 */
 +	if (rqstp->rq_cred.cr_flavor != RPC_AUTH_UNIX)
 +		return nfserr_layoutunavailable;
@@ -5212,10 +5226,13 @@ index 000000000..462b5b01b
 +
 +	/*
 +	 * A layout is what tells a client where the data service is, so this is
-+	 * where it has to exist; a failure here means port 0 in the layout and
-+	 * a client that falls back to MDS I/O, which is correct.
++	 * where it has to exist. If it cannot be started there is no port to put
++	 * in the layout, and the client - which does not look at the port, and
++	 * would ask rpcbind for a service that was never registered - is told not
++	 * to use pNFS for this file instead.
 +	 */
-+	encoded_ds_start();
++	if (encoded_ds_start() || !encoded_ds_get_port())
++		return nfserr_layoutunavailable;
 +
 +	bl = kzalloc(sizeof(*bl), GFP_KERNEL);
 +	if (!bl)
@@ -6476,8 +6493,26 @@ index 000000000..ffb01796f
 +	debugfs_remove_recursive(encoded_ds_debugfs);
 +	encoded_ds_debugfs = NULL;
 +}
+diff --git a/fs/nfsd/export.c b/fs/nfsd/export.c
+index e33843a93..789ad64d3 100644
+--- a/fs/nfsd/export.c
++++ b/fs/nfsd/export.c
+@@ -722,8 +722,12 @@ static int svc_export_parse(struct cache_detail *cd, char *mesg, int mlen)
+ 			goto out4;
+ 		err = 0;
+ 
+-		if (exp.ex_flags & NFSEXP_PNFS)
++		if (exp.ex_flags & NFSEXP_PNFS) {
++			err = nfsd4_check_layout_flavors(&exp);
++			if (err)
++				goto out4;
+ 			nfsd4_setup_layout_type(&exp);
++		}
+ 	}
+ 
+ 	expp = svc_export_lookup(&exp);
 diff --git a/fs/nfsd/nfs4layouts.c b/fs/nfsd/nfs4layouts.c
-index 8ec980c69..e3284e0c2 100644
+index 8ec980c69..53d51f8b0 100644
 --- a/fs/nfsd/nfs4layouts.c
 +++ b/fs/nfsd/nfs4layouts.c
 @@ -8,6 +8,7 @@
@@ -6498,7 +6533,61 @@ index 8ec980c69..e3284e0c2 100644
  };
  
  /* pNFS device ID to export fsid mapping */
-@@ -138,6 +142,15 @@ void nfsd4_setup_layout_type(struct svc_export *exp)
+@@ -123,6 +127,53 @@ nfsd4_set_deviceid(struct nfsd4_deviceid *id, const struct svc_fh *fhp,
+ 	return 0;
+ }
+ 
++/**
++ * nfsd4_check_layout_flavors - refuse an export the encoded layout cannot serve
++ * @exp: the export being loaded, with its flags and security flavours parsed
++ *
++ * The encoded-extent data service authenticates AUTH_NULL and AUTH_UNIX only;
++ * it has no RPCSEC_GSS. An export of a filesystem that offers the encoded layout,
++ * with the pnfs flag, and with a GSS flavour among its sec= options is a
++ * configuration the layout cannot honour, and it is refused when it is loaded -
++ * which is when the administrator is looking - instead of every client of it
++ * being declined a layout at I/O time without anyone being told.
++ *
++ * Only filesystems with encoded_extent_ops are affected: the other layout types
++ * handle GSS themselves, and a pnfs export of one of those with sec=krb5 is
++ * legitimate. Drop the pnfs flag, or the GSS flavours, to export it.
++ *
++ * Return: 0, or -EINVAL.
++ */
++int nfsd4_check_layout_flavors(struct svc_export *exp)
++{
++#ifdef CONFIG_NFSD_BCACHEFS_LAYOUT
++	struct super_block *sb = exp->ex_path.mnt->mnt_sb;
++	unsigned int i;
++
++	if (!sb->s_export_op || !sb->s_export_op->encoded_extent_ops)
++		return 0;
++
++	for (i = 0; i < exp->ex_nflavors; i++) {
++		char *tmp, *name = NULL;
++
++		/* RPC_AUTH_NULL..RPC_AUTH_MAXFLAVOR are the non-GSS flavours */
++		if (exp->ex_flavors[i].pseudoflavor <= RPC_AUTH_MAXFLAVOR)
++			continue;
++
++		/* The path, not the dentry: a mount root's name is just "/". */
++		tmp = kmalloc(PATH_MAX, GFP_KERNEL);
++		if (tmp)
++			name = d_path(&exp->ex_path, tmp, PATH_MAX);
++		pr_err("nfsd: refusing to export %s with pnfs: the encoded-extent layout does not support RPCSEC_GSS (sec=%u); drop pnfs or the GSS flavours\n",
++		       IS_ERR_OR_NULL(name) ? "(unknown path)" : name,
++		       exp->ex_flavors[i].pseudoflavor);
++		kfree(tmp);
++		return -EINVAL;
++	}
++#endif
++	return 0;
++}
++
+ void nfsd4_setup_layout_type(struct svc_export *exp)
+ {
+ 	struct nfsd_net *nn = net_generic(exp->cd->net, nfsd_net_id);
+@@ -138,6 +189,15 @@ void nfsd4_setup_layout_type(struct svc_export *exp)
  	if (IS_ENABLED(CONFIG_NFSD_SCSILAYOUT) &&
  	    (block_supported & EXPFS_BLOCK_OUT_OF_BAND_ID))
  		exp->ex_layout_types |= 1 << LAYOUT_SCSI;
@@ -6514,7 +6603,7 @@ index 8ec980c69..e3284e0c2 100644
  }
  
  void nfsd4_close_layout(struct nfs4_layout_stateid *ls)
-@@ -779,6 +792,13 @@ nfsd4_init_pnfs(void)
+@@ -779,6 +839,13 @@ nfsd4_init_pnfs(void)
  		kmem_cache_destroy(nfs4_layout_cache);
  		return -ENOMEM;
  	}
@@ -6528,7 +6617,7 @@ index 8ec980c69..e3284e0c2 100644
  	return 0;
  }
  
-@@ -787,6 +807,10 @@ nfsd4_exit_pnfs(void)
+@@ -787,6 +854,10 @@ nfsd4_exit_pnfs(void)
  {
  	int i;
  
@@ -6540,7 +6629,7 @@ index 8ec980c69..e3284e0c2 100644
  	kmem_cache_destroy(nfs4_layout_stateid_cache);
  
 diff --git a/fs/nfsd/pnfs.h b/fs/nfsd/pnfs.h
-index db9af7804..c5a3db7c0 100644
+index db9af7804..c0d82a534 100644
 --- a/fs/nfsd/pnfs.h
 +++ b/fs/nfsd/pnfs.h
 @@ -52,6 +52,9 @@ extern const struct nfsd4_layout_ops scsi_layout_ops;
@@ -6553,6 +6642,26 @@ index db9af7804..c5a3db7c0 100644
  
  __be32 nfsd4_preprocess_layout_stateid(struct svc_rqst *rqstp,
  		struct nfsd4_compound_state *cstate, stateid_t *stateid,
+@@ -71,6 +74,7 @@ struct nfsd4_deviceid_map *nfsd4_find_devid_map(int idx);
+ 
+ #ifdef CONFIG_NFSD_PNFS
+ void nfsd4_setup_layout_type(struct svc_export *exp);
++int nfsd4_check_layout_flavors(struct svc_export *exp);
+ void nfsd4_return_all_client_layouts(struct nfs4_client *);
+ void nfsd4_return_all_file_layouts(struct nfs4_client *clp,
+ 		struct nfs4_file *fp);
+@@ -86,6 +90,11 @@ static inline void nfsd4_setup_layout_type(struct svc_export *exp)
+ {
+ }
+ 
++static inline int nfsd4_check_layout_flavors(struct svc_export *exp)
++{
++	return 0;
++}
++
+ static inline void nfsd4_return_all_client_layouts(struct nfs4_client *clp)
+ {
+ }
 diff --git a/include/linux/encoded_extent.h b/include/linux/encoded_extent.h
 new file mode 100644
 index 000000000..1b477faa4

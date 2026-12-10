@@ -1,106 +1,59 @@
 #!/usr/bin/env bash
-# Regenerate a kernel patch from a modified ("spike") tree.
+# Regenerate the kernel patch from the checkout in linux/ (branch `pnfs`).
 #
-#   ./mkpatch.sh                       # 6.18 LTS: the live tree (git diff)
-#   ./mkpatch.sh --check               # exit 1 if the patch is out of date
-#   SPIKE=<modified 7.2.x tree> PRISTINE=/home/tyler/.cache/pnfs-7.2.3/linux-7.2.3 \
-#   OUT=./nix/patches/pnfs-layout-7.2.patch SPIKE=<7.2 tree> ./mkpatch.sh  # other kernels
+#   dev/mkpatch.sh            # write nix/patches/pnfs-layout-6.18.patch
+#   dev/mkpatch.sh --check    # exit 1 if the patch on disk is out of date
 #
-# The spike tree is a pristine kernel extraction with our changes; the patch is
-# a unified diff over just the files we touch, so it applies with `patch -p1` to
-# a pristine tree of the same version (and is how the NixOS test gets a kernel
-# with the layout type in it).
+# The patch is `git diff baseline` over the WHOLE tree: every tracked file that
+# differs from the tag the checkout is based on, and nothing else. `baseline` is
+# the stable release the series sits on (v6.18.66), so the tree's history is the
+# source of truth and build artifacts cannot leak in - they are untracked.
 #
-# The file list below is explicit on purpose: a new file has to be added here,
-# which is also the reminder that the patch's coverage is a decision, not an
-# accident. The pristine tree is extracted once and cached.
+# There is deliberately no list of files to include. There used to be one, "so
+# that the patch's coverage is a decision and not an accident", and it was left
+# wrong three times: a hook in fs/nfs/read.c, one in fs/nfs/pnfs.c and one in
+# fs/nfsd/export.c each compiled, linked and passed every check that did not
+# exercise them, because the generated patch did not contain them (doc/gotchas.md
+# 40 and 50). A list that has to be kept in step by hand is a bug waiting for
+# the next file; a diff of the tree has nothing to keep in step.
+#
+# What can still go wrong is a NEW file that is not tracked, which `git diff`
+# does not show. That is refused below, rather than left to be noticed.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 spike=${SPIKE:-$root/linux}
 out=${OUT:-$root/nix/patches/pnfs-layout-6.18.patch}
-pristine=${PRISTINE:-/home/tyler/.cache/pnfs-6.18.66/linux-6.18.66}
-tarball=${TARBALL:-/nix/store/vvz53vgsqp4i8xq3bmvv1xbnz672cnc2-linux-6.18.66.tar.xz}
+baseline=${BASELINE:-baseline}
+
+if ! git -C "$spike" rev-parse --verify --quiet "$baseline^{commit}" >/dev/null; then
+	echo "mkpatch: $spike has no '$baseline' to diff against" >&2
+	echo "mkpatch:   git -C $spike tag baseline <the release this series is based on>" >&2
+	exit 1
+fi
+
+# A file the patch would miss: new, untracked, and not ignored. Build output is
+# ignored; a source file that is neither tracked nor ignored is somebody's
+# forgotten `git add`.
+untracked=$(git -C "$spike" ls-files --others --exclude-standard)
+if [ -n "$untracked" ]; then
+	echo "mkpatch: untracked files are not in the patch - git add them, or ignore them:" >&2
+	echo "$untracked" | sed 's/^/mkpatch:   /' >&2
+	exit 1
+fi
 
 # --check: generate as usual, but compare against the patch on disk instead of
 # replacing it, so a caller can tell whether the test would build the checkout's
-# current state.  Same generation path, so it cannot disagree with a real run.
+# current state. Same generation path, so it cannot disagree with a real run.
 check_against=
 if [ "${1:-}" = "--check" ]; then
 	check_against=$out
 	out=$(mktemp)
 fi
 
-files=(
-	include/linux/nfs4.h
-	include/linux/exportfs.h
-	include/linux/encoded_extent.h
-	include/linux/encoded_extent_ds.h
-	fs/Kconfig
-	fs/Makefile
-	fs/encoded_extent.c
-	fs/nfsd/pnfs.h
-	fs/nfsd/nfs4layouts.c
-	fs/nfsd/Makefile
-	fs/nfsd/Kconfig
-	fs/nfsd/encoded_ds.c
-	fs/nfsd/bcachefs_layout.c
-	fs/nfs/Makefile
-	fs/nfs/Kconfig
-	fs/nfs/internal.h
-	fs/nfs/localio.c
-	fs/nfs/pnfs.c
-	fs/nfs/pnfs.h
-	fs/nfs/read.c
-	fs/nfs/bcachefs_layout.c
-	fs/nfs/bcachefs_ds.c
-	fs/nfs/bcachefs_ds.h
-	fs/btrfs/ioctl.c
-	fs/btrfs/export.c
-	fs/btrfs/btrfs_inode.h
-	fs/btrfs/compression.h
-	fs/btrfs/zstd.c
-	fs/btrfs/super.c
-	fs/btrfs/Makefile
-	fs/btrfs/encoded_extent.c
-)
-
-if [ ! -d "$pristine" ]; then
-	mkdir -p "$(dirname "$pristine")"
-	tar -xf "$tarball" -C "$(dirname "$pristine")"
-fi
-
-for f in "${files[@]}"; do
-	if [ ! -f "$spike/$f" ]; then
-		echo "mkpatch: $f listed but missing from the spike tree" >&2
-		exit 1
-	fi
-done
-
-# The spike tree is a git checkout whose first commit is the pristine sources,
-# tagged "baseline"; the patch is the tree against that tag, so the tree's
-# history is the source of truth and build artifacts cannot leak in. The file
-# list still bounds it, and is still the decision about what the patch covers.
-#
-# A file that is new has to be in the index (git add) or it will not appear.
-if git -C "$spike" rev-parse --verify --quiet "${baseline:-baseline}" >/dev/null; then
-	git -C "$spike" diff --no-abbrev "${baseline:-baseline}" -- \
-		"${files[@]}" > "$out"
-else
-	work=$(mktemp -d)
-	trap 'rm -rf "$work"' EXIT
-
-	for f in "${files[@]}"; do
-		mkdir -p "$work/a/$(dirname "$f")" "$work/b/$(dirname "$f")"
-		if [ -f "$pristine/$f" ]; then
-			cp "$pristine/$f" "$work/a/$f"
-		fi
-		cp "$spike/$f" "$work/b/$f"
-	done
-
-	( cd "$work" && diff -ruN a b ) > "$out" || true
-fi
+git -C "$spike" diff --no-abbrev "$baseline" > "$out"
+nfiles=$(grep -c '^diff --git' "$out" || true)
 
 if [ -n "$check_against" ]; then
 	if [ -f "$check_against" ] && cmp -s "$out" "$check_against"; then
@@ -112,4 +65,4 @@ if [ -n "$check_against" ]; then
 	exit 1
 fi
 
-echo "wrote $out ($(wc -l < "$out") lines, ${#files[@]} files)"
+echo "wrote $out ($(wc -l < "$out") lines, $nfiles files)"

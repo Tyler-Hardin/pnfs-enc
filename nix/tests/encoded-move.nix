@@ -32,7 +32,7 @@
 
 let
   kernelBed = import ./kernel-bed.nix { inherit pkgs lib src; };
-  inherit (kernelBed) linuxPackages bcachefsModule;
+  inherit (kernelBed) linuxPackages bcachefsModule bcachefsTools;
 
   common = { ... }: {
     imports = [ ./emulation.nix ];
@@ -40,7 +40,7 @@ let
     boot.kernelPackages = linuxPackages;
     boot.extraModulePackages = [ bcachefsModule ];
 
-    environment.systemPackages = [ pkgs.nfs-utils pkgs.bcachefs-tools ];
+    environment.systemPackages = [ pkgs.nfs-utils bcachefsTools ];
     networking.firewall.enable = false;
 
     virtualisation.cores = 4;
@@ -206,6 +206,80 @@ pkgs.testers.nixosTest {
             server.log("dmesg: " + server.execute("dmesg | tail -15")[1])
             assert False, "%s was not stored as written" % name
     server.log("before the move:\n" + usage())
+
+    # --- a compression change on a key that cannot take one -----------------------
+    # The other mover: reconcile asked to recompress. A key that is whole blocks
+    # can be decoded and written back; tail.bin's last key is not, and cannot be.
+    # Reconcile used to queue it anyway, the write path refused it, and reconcile -
+    # which skips an error it does not recognise and leaves the key in its work
+    # list - picked it straight up again: the failure counter climbing by millions
+    # a second, a reconcile thread busy for good, and the pending compression work
+    # never draining. So: the other file is recompressed, this one is left alone,
+    # and the work is *gone*, not retried. Before the evacuation, not after: that
+    # leaves the filesystem's target device evacuating, and reconcile has nowhere to
+    # write.
+    uuid = server.succeed("ls /sys/fs/bcachefs | grep -E '^[0-9a-f-]{36}$' | head -1").strip()
+
+    def count(path):
+        """A counter's 'since mount' value, from its human-readable form."""
+        txt = server.succeed("cat /sys/fs/bcachefs/%s/counters/%s" % (uuid, path))
+        word = txt.split("since mount:")[1].split()[0]
+        mult = {"k": 1e3, "M": 1e6, "G": 1e9}.get(word[-1], 1)
+        return float(word.rstrip("kMG")) * mult
+
+    def key_codecs(name):
+        ino = server.succeed("stat -c %%i %s/%s" % (MV, name)).strip()
+        out = server.succeed(
+            "grep -A2 -F '%s:' /sys/kernel/debug/bcachefs/%s/btrees/extents/keys | "
+            "grep -oE 'compress [a-z0-9]+'" % (ino, uuid))
+        return out.split("compress ")[1:]
+
+    server.succeed("dmesg -C")
+    for name in ("whole.bin", "tail.bin"):
+        server.succeed("bcachefs set-file-option --background_compression=lz4 %s/%s" % (MV, name))
+    server.succeed("echo 1 > /sys/fs/bcachefs/%s/internal/trigger_reconcile_wakeup" % uuid)
+
+    def whole_recompressed():
+        codecs = [c.strip() for c in key_codecs("whole.bin")]
+        return bool(codecs) and all(c == "lz4" for c in codecs)
+    for _ in range(60):
+        if whole_recompressed():
+            break
+        server.execute("sleep 1")
+    if not whole_recompressed():
+        server.log("reconcile status:\n" + server.execute("bcachefs reconcile status %s 2>&1" % MV)[1])
+        server.log("dmesg: " + server.execute("dmesg | tail -15")[1])
+    assert whole_recompressed(), \
+        "whole.bin was not recompressed: %s" % key_codecs("whole.bin")
+    tail = [c.strip() for c in key_codecs("tail.bin")]
+    server.log("tail.bin key codecs after the change: %s" % tail)
+    assert tail[-1] == "zstd", \
+        "the sector-granular tail key was rewritten (%s): it cannot be decoded and written back" % tail
+
+    # The work has to *drain*: pending compression back to nothing, and the failure
+    # counter not climbing.
+    def pending():
+        return server.succeed(
+            "bcachefs reconcile status %s | awk '/compression:/{print $2}'" % MV).strip()
+    for _ in range(30):
+        if pending() == "0":
+            break
+        server.execute("sleep 1")
+    server.log("reconcile status:\n" + server.succeed("bcachefs reconcile status %s" % MV))
+    assert pending() == "0", \
+        "reconcile still has %s of compression work pending for a key it cannot change" % pending()
+    f0, d0 = count("data_update_fail"), count("reconcile_data")
+    server.execute("sleep 5")
+    f1, d1 = count("data_update_fail"), count("reconcile_data")
+    server.log("over 5 s: data_update_fail %+.0f, reconcile_data %+.0f" % (f1 - f0, d1 - d0))
+    assert f1 - f0 < 10000 and d1 - d0 < 10000, \
+        ("reconcile is spinning on a key it cannot move: data_update_fail +%.0f and "
+         "reconcile_data +%.0f in five seconds" % (f1 - f0, d1 - d0))
+    no_kernel_complaints("after the recompression")
+    assert "unhandled error from move_extent" not in server.succeed("dmesg"), \
+        "reconcile logged an unhandled error from move_extent"
+    for name, digest in want.items():
+        assert sha("cat %s/%s" % (MV, name)) == digest, "%s was changed by being recompressed" % name
 
     # --- the move ----------------------------------------------------------------
     # Everything on `src` goes to `dst`: the file data, and the btree with it.

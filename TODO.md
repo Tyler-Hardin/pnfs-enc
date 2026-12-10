@@ -93,31 +93,29 @@ actually gets.
 
 ## What is next
 
-### Left by the move to 6.18.66 / bcachefs-tools v1.39.7
+### Before and after the release
 
-The update itself is done (doc/gotchas.md 41-48 are what it turned up); what it
-could not close:
+The prioritised list is in [`doc/release-review.md`](doc/release-review.md) (what to do
+before a release, what to simplify after, and the Rust question). What it leaves open:
 
-- **Encoded writes at a 512-byte block size store a wrong tail (gotcha 49).** Zero
-  or random-looking bytes in the last sectors of a file written through the data
-  service, 32 of 54 runs, 0 of 18 at 4096. Possibly uninitialised memory in the
-  file. Unreproduced under any shape this project ships, unexplained, and worth
-  an afternoon before anyone formats a small device and exports it.
-- **A mover that must *change* a sector-granular key.** `encoded-move` moves such
-  a key as it stands, which is the only kind of move there is for it. A rebalance
-  that wants to recompress one has to decode it, and a key that is not whole
-  blocks cannot be decoded and written back, so the write path refuses it. What
-  the mover does with the refusal is unlooked-at: if it retries, that is a hot
-  loop where there used to be a panic. The keys are not only the fork's - an
-  upstream-written extent that an encoded write overwrites part of is split into
-  sector-granular pieces too.
-- **`sec=krb5` is not tested.** The three declines share a status now and the TLS
-  one is tested; the AUTH_UNIX check beside it is the same line, but it has no
-  kerberos bed behind it.
+- **Encoded writes at a 512-byte block size store a wrong tail (gotcha 49).** Mitigated -
+  no layout is offered below page-size blocks, and `encoded-limits` checks that - but not
+  explained. Zero or random-looking bytes in the last sectors of a file, 32 of 54 runs at
+  512 and none of 18 at 4096; possibly uninitialised memory in the file. Worth an afternoon
+  before the mitigation is relied on rather than understood.
+- **The bcachefs half is pinned to v1.39.7 and moving past it is a Rust port.** Upstream's
+  `master` has no C left in `fs/` and no C-only build; every upstream file the fork edits is
+  gone. Switch criteria and the cost are in `doc/release-review.md` section 4.
+- **The userspace tools must match the module.** The fork changes reconcile logic the module
+  and the tools share, so `bcachefs fsck` from the stock tools calls the module's reconcile
+  entries incorrect (`extent_io_opts_not_set`) for a file with a sector-granular tail. The
+  flake builds the matching tools (`packages.bcachefs-tools`) and the NixOS module installs
+  them; a deployment that uses its distribution's tools gets the noise, and `fsck -y` would
+  rewrite the entries (harmless: the module then skips them).
 - **The sibling branches are parked on the old bases**: `pool-hot-path` and
-  `promote-on-write` in both checkouts, `nix-emulation-bed` in bcachefs-tools,
-  and the worktrees under `.worktrees/`. They need the same rebase before they
-  are merged.
+  `promote-on-write` in both checkouts, `nix-emulation-bed` in bcachefs-tools, and the
+  worktrees under `.worktrees/`. They need the same rebase before they are merged, or
+  deleting.
 
 ### More tests
 

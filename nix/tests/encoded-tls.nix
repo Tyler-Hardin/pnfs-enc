@@ -34,7 +34,7 @@
 
 let
   kernelBed = import ./kernel-bed.nix { inherit pkgs lib src; };
-  inherit (kernelBed) linuxPackages bcachefsModule;
+  inherit (kernelBed) linuxPackages bcachefsModule bcachefsTools;
 
   runWithOpenSSL = name: cmd: pkgs.runCommand name { buildInputs = [ pkgs.openssl ]; } cmd;
 
@@ -64,7 +64,7 @@ let
     # The client needs the module too, though only as the codec's provider.
     boot.extraModulePackages = [ bcachefsModule ];
 
-    environment.systemPackages = [ pkgs.nfs-utils pkgs.bcachefs-tools ];
+    environment.systemPackages = [ pkgs.nfs-utils bcachefsTools ];
     networking.firewall.enable = false;
 
     virtualisation.cores = 4;
@@ -337,5 +337,59 @@ pkgs.testers.nixosTest {
     # What is on disk is what was written, through either.
     assert sha(server, "cat /srv/export/tls/t.bin") == \
         sha(server, "head -c %d /dev/zero | tr '\\000' 'T'" % MIB), "t.bin is not what was written"
+
+    # --- a GSS flavour on a pnfs export is refused where the export is made -------
+    # The data service has no RPCSEC_GSS and none is planned, so an export of this
+    # filesystem with the pnfs flag that names a GSS flavour is not installed, and the
+    # server says why, instead of every kerberos mount of it being quietly declined a
+    # layout. The same flavours without pnfs, and pnfs without them, are ordinary
+    # exports and are installed.
+    #
+    # This writes the export line to the kernel's cache channel itself - the line
+    # mountd would write - because that write is where the kernel says yes or no
+    # (EINVAL), and going through exportfs, mountd and a mount hides it: exportfs
+    # takes the refusal for a mountd problem, a nested path is served from its
+    # parent's export when it has none of its own, and a negative cache entry stays
+    # until it expires.
+    PNFS = 0x20000                    # NFSEXP_PNFS
+    FLAGS = PNFS | 0x1 | 0x2          # rw, insecure: what the line needs to look real
+    KRB5 = 390003                     # RPC_AUTH_GSS_KRB5
+
+    def install(path, flags, flavours):
+        sec = ""
+        if flavours:
+            sec = " secinfo %d %s" % (len(flavours), " ".join("%d %d" % (f, flags) for f in flavours))
+        # The expiry is wall-clock seconds, in the future.
+        return server.execute(
+            "echo \"* %s $(( $(date +%%s) + 3600 )) %d 65534 65534 1%s\" "
+            "> /proc/net/rpc/nfsd.export/channel 2>&1" % (path, flags, sec))
+
+    def cached(path):
+        out = server.succeed("cat /proc/net/rpc/nfsd.export/content")
+        return [l for l in out.splitlines() if l.startswith(path + " ") or l.startswith(path + "\t")]
+
+    # a fresh export of the filesystem, so no earlier cache entry is in the way
+    server.succeed("mkdir -p /srv/export/gss && mount --bind /srv/export/plain /srv/export/gss")
+    path = "/srv/export/gss"
+    server.succeed("dmesg -C")
+    rc_ctl, out_ctl = install(path, FLAGS & ~PNFS, [1, KRB5])          # krb5, no pnfs
+    server.log("krb5 without pnfs: rc=%d %s; cache: %s" % (rc_ctl, out_ctl.strip(), cached(path)))
+    assert rc_ctl == 0, "an export with a GSS flavour and without pnfs was refused: %s" % out_ctl
+    assert "RPCSEC_GSS" not in server.execute("dmesg")[1], "a non-pnfs export logged the GSS refusal"
+
+    server.succeed("dmesg -C")
+    rc_p, out_p = install(path, FLAGS, [1])                            # pnfs, no GSS
+    server.log("pnfs without krb5: rc=%d %s" % (rc_p, out_p.strip()))
+    assert rc_p == 0, "a pnfs export with no GSS flavour was refused: %s" % out_p
+
+    server.succeed("dmesg -C")
+    rc_g, out_g = install(path, FLAGS, [1, KRB5])                      # pnfs and krb5
+    dm = server.execute("dmesg | grep -F 'RPCSEC_GSS'")[1]
+    server.log("pnfs + krb5: rc=%d %s; server said: %s" % (rc_g, out_g.strip(), dm.strip()))
+    assert rc_g != 0, "an export with pnfs and a GSS flavour was installed"
+    assert "refusing to export" in dm and "RPCSEC_GSS" in dm and path in dm, \
+        "the export was refused, but the log did not say why or which: %r" % dm
+    # nfsd's export cache holds the mount; best effort, the VM is rebooted next.
+    server.execute("exportfs -f; umount -l /srv/export/gss; rmdir /srv/export/gss")
   '';
 }

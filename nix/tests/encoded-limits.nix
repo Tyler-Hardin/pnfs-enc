@@ -43,7 +43,7 @@
 
 let
   kernelBed = import ./kernel-bed.nix { inherit pkgs lib src; };
-  inherit (kernelBed) linuxPackages bcachefsModule;
+  inherit (kernelBed) linuxPackages bcachefsModule bcachefsTools;
 
   # Set a user's hard quota and read the user's usage, by fd (see qlim.c).
   qlim = pkgs.stdenv.mkDerivation {
@@ -65,7 +65,7 @@ let
     # is loaded by name when a layout asks for it.
     boot.extraModulePackages = [ bcachefsModule ];
 
-    environment.systemPackages = [ pkgs.nfs-utils pkgs.bcachefs-tools qlim ];
+    environment.systemPackages = [ pkgs.nfs-utils bcachefsTools qlim ];
     networking.firewall.enable = false;
 
     virtualisation.cores = 4;
@@ -91,6 +91,7 @@ pkgs.testers.nixosTest {
       virtualisation.testEmulation.disks = {
         lim-quota = { size = 512; };
         lim-full = { size = 256; };
+        lim-small = { size = 128; };
       };
 
       services.nfs.server.enable = true;
@@ -98,6 +99,7 @@ pkgs.testers.nixosTest {
         /srv/export *(rw,fsid=0,insecure,no_subtree_check,crossmnt,pnfs,no_root_squash)
         /srv/export/quota *(${exportOpts},fsid=1)
         /srv/export/full *(${exportOpts},fsid=2)
+        /srv/export/small *(${exportOpts},fsid=3)
       '';
     };
 
@@ -185,7 +187,13 @@ pkgs.testers.nixosTest {
                    "--usrquota /dev/mapper/lim-quota")
     server.succeed("mkfs.bcachefs -f -L limf --block_size=4096 --replicas=1 --compression=zstd "
                    "/dev/mapper/lim-full")
-    server.succeed("mkdir -p /srv/export/quota /srv/export/full")
+    # 512-byte blocks, on purpose: this one is the filesystem the data service must
+    # not serve (see the arm below).
+    server.succeed("mkfs.bcachefs -f -L lims --block_size=512 --replicas=1 "
+                   "--compression=zstd /dev/mapper/lim-small")
+    server.succeed("mkdir -p /srv/export/quota /srv/export/full /srv/export/small")
+    server.succeed("mount -t bcachefs /dev/mapper/lim-small /srv/export/small")
+    server.succeed("chmod 0777 /srv/export/small")
     server.succeed("mount -t bcachefs /dev/mapper/lim-quota /srv/export/quota")
     server.succeed("mount -t bcachefs /dev/mapper/lim-full /srv/export/full")
     server.succeed("chmod 0777 /srv/export/quota /srv/export/full")
@@ -336,6 +344,29 @@ pkgs.testers.nixosTest {
     client.wait_until_succeeds(
         "head -c 1048576 /dev/zero | tr '\\000' 'Z' > /mnt/full/after.bin", timeout=120)
 
+    # --- 512-byte blocks: no layout ------------------------------------------------
+    # A filesystem with blocks smaller than a page is not served (gotchas 49): the
+    # server declines the layout, the client uses the MDS, and what is written
+    # reads back right. What would show the mitigation missing is the data service
+    # taking the write - and, on this filesystem, storing a wrong tail.
+    lseg0, dsw0, dsr0 = counter("lseg_alloc"), ds_counter("write"), ds_counter("read")
+    server.succeed("dmesg -C")
+    client.succeed(fill("S", MIB + 1000, "/mnt/small/s.bin"))
+    client.succeed("echo 3 > /proc/sys/vm/drop_caches")
+    want = sha("head -c %d /dev/zero | tr '\\000' 'S'" % (MIB + 1000))
+    assert client.succeed("sha256sum /mnt/small/s.bin").split()[0] == want, \
+        "a file written to the 512-byte-block filesystem did not read back right"
+    assert sha("cat /srv/export/small/s.bin") == want, "the stored file is wrong"
+    dm = server.execute("dmesg | grep -F 'block size is 512'")[1]
+    client.log("512-byte blocks: layout segments +%d, service writes +%d, reads +%d; server said: %s" %
+               (counter("lseg_alloc") - lseg0, ds_counter("write") - dsw0,
+                ds_counter("read") - dsr0, dm.strip()[:160]))
+    assert counter("lseg_alloc") == lseg0, \
+        "a layout segment was handed out for a filesystem with 512-byte blocks"
+    assert ds_counter("write") == dsw0 and ds_counter("read") == dsr0, \
+        "the data service took traffic for a filesystem with 512-byte blocks"
+    assert "block size is 512" in dm, "the module did not say why no layout was offered"
+
     # --- the filesystems' own books ------------------------------------------
     # Nothing above reads them: a data assertion sees bytes, and a quota or
     # i_sectors count that drifted leaves the bytes right. fsck is what checks
@@ -345,7 +376,7 @@ pkgs.testers.nixosTest {
     client.execute("umount -l /mnt")
     server.shutdown()
     server.start()
-    for dev in ("lim-quota", "lim-full"):
+    for dev in ("lim-quota", "lim-full", "lim-small"):
         server.wait_until_succeeds("test -e /dev/mapper/%s" % dev, timeout=180)
         rcF, outF = server.execute("bcachefs fsck -n /dev/mapper/%s 2>&1" % dev)
         server.log("fsck %s: rc=%d: %s" % (dev, rcF, outF.strip()[-1200:]))

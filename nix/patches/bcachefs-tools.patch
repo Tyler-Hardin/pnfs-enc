@@ -1,3 +1,18 @@
+diff --git a/.gitignore b/.gitignore
+index d7fb85e3e..a54fe2a18 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -6,8 +6,8 @@ bcachefs.5
+ *.so
+ *.d
+ *.a
+-version.h
+-version.h.new
++/version.h
++/version.h.new
+ tags
+ TAGS
+ cscope*
 diff --git a/CLAUDE.md b/CLAUDE.md
 deleted file mode 100644
 index ddff79484..000000000
@@ -230,6 +245,35 @@ index 81958ace5..5c0a662b5 100644
  	req->watermark			= watermark;
  	req->flags			= flags;
  	req->devs_have			= devs_have;
+diff --git a/fs/data/extents.h b/fs/data/extents.h
+index da5548bad..2ec2187e8 100644
+--- a/fs/data/extents.h
++++ b/fs/data/extents.h
+@@ -608,6 +608,24 @@ static inline struct bch_devs_list bch2_bkey_devs(const struct bch_fs *c, struct
+ 	return ret;
+ }
+ 
++/*
++ * Is the key's live range a whole number of blocks?  Upstream's keys always are.
++ * The encoded-extent write ends a key where its request's data ends, to the sector
++ * (bch2_encoded_write_unit()), so a file written through the data service has a key
++ * that is not at its tail, and any extent an encoded write overwrites part of is
++ * split into such pieces.
++ *
++ * Such a key cannot be decompressed and written back: the plaintext is live_size
++ * sectors and bch2_write_extent() takes whole blocks only (see
++ * bch2_write_prep_encoded_data(), which refuses it).  So it cannot be recompressed
++ * either, and reconcile must not ask - a compression change it cannot make is not
++ * work that fails once, it is work that is picked up again at once, forever.
++ */
++static inline bool bch2_bkey_live_whole_blocks(const struct bch_fs *c, struct bkey_s_c k)
++{
++	return !(((u64) k.k->size << 9) & (block_bytes(c) - 1));
++}
++
+ bool bch2_bkey_is_incompressible(const struct bch_fs *, struct bkey_s_c);
+ void bch2_bkey_propagate_incompressible(const struct bch_fs *, struct bkey_i *, struct bkey_s_c);
+ 
 diff --git a/fs/data/extents_types.h b/fs/data/extents_types.h
 index 9e717a8eb..794f70c89 100644
 --- a/fs/data/extents_types.h
@@ -260,7 +304,7 @@ index 9e717a8eb..794f70c89 100644
  enum __bch_read_flags {
  #define x(n)	__BCH_READ_##n,
 diff --git a/fs/data/read.c b/fs/data/read.c
-index b74750c82..2b9f38b31 100644
+index b74750c82..e642ccd0e 100644
 --- a/fs/data/read.c
 +++ b/fs/data/read.c
 @@ -743,6 +743,32 @@ static void bch2_rbio_retry(struct work_struct *work)
@@ -322,6 +366,15 @@ index b74750c82..2b9f38b31 100644
  		/* Adjust crc to point to subset of data we want: */
  		crc.offset     += rbio->offset_into_extent;
  		crc.live_size	= bvec_iter_sectors(rbio->bvec_iter);
+@@ -1151,7 +1185,7 @@ static void bch2_read_endio(struct bio *bio)
+ 	if (rbio->bounce) {
+ 		rbio->bio.bi_iter.bi_size	= rbio->pick.crc.compressed_size << 9;
+ 		rbio->bio.bi_iter.bi_idx	= 0;
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
++#if !defined(__KERNEL__) || LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
+ 		rbio->bio.bi_iter.bi_bvec_done	= 0;
+ #else
+ 		rbio->bio.bi_iter.bi_offset	= 0;
 @@ -1611,17 +1645,14 @@ int __bch2_read_extent(struct btree_trans *trans,
  	}
  
@@ -373,6 +426,39 @@ index b74750c82..2b9f38b31 100644
  
  	if (likely(decode))
  		if (crc_is_compressed(pick.crc) ||
+diff --git a/fs/data/reconcile/trigger.c b/fs/data/reconcile/trigger.c
+index f1357fd21..152364a64 100644
+--- a/fs/data/reconcile/trigger.c
++++ b/fs/data/reconcile/trigger.c
+@@ -549,7 +549,13 @@ static int bch2_bkey_needs_reconcile(struct btree_trans *trans, struct bkey_s_c
+ 			bkey_s_c_to_stripe(k).v->needs_reconcile;
+ 	}
+ 
+-	if (unwritten || incompressible)
++	/*
++	 * A key that cannot be recompressed does not need it: unwritten and
++	 * incompressible data have nothing to recompress, and a key that is not
++	 * whole blocks cannot be decoded and written back (see
++	 * bch2_bkey_live_whole_blocks()).
++	 */
++	if (unwritten || incompressible || !bch2_bkey_live_whole_blocks(c, k))
+ 		r.need_rb &= ~BIT(BCH_RECONCILE_background_compression);
+ 
+ 	if (unwritten)
+diff --git a/fs/data/reconcile/work.c b/fs/data/reconcile/work.c
+index 6949c68d4..7470fae95 100644
+--- a/fs/data/reconcile/work.c
++++ b/fs/data/reconcile/work.c
+@@ -648,7 +648,8 @@ skip_ec:
+ 				data_opts->ptrs_kill |= ptr_bit;
+ 
+ 			if ((r->need_rb & BIT(BCH_RECONCILE_background_compression)) &&
+-			    p.crc.compression_type != compression_type)
++			    p.crc.compression_type != compression_type &&
++			    bch2_bkey_live_whole_blocks(c, k))
+ 				data_opts->ptrs_kill |= ptr_bit;
+ 
+ 			if ((r->need_rb & BIT(BCH_RECONCILE_background_target)) &&
 diff --git a/fs/data/update.c b/fs/data/update.c
 index 5ddf7da8c..bdbbbfc5a 100644
 --- a/fs/data/update.c
@@ -402,7 +488,7 @@ index 5ddf7da8c..bdbbbfc5a 100644
  	for_each_set_bit(i, devs.d, BCH_SB_MEMBERS_MAX) {
  		if (bch2_dev_list_has_dev(*devs_have, i))
 diff --git a/fs/data/write.c b/fs/data/write.c
-index 2695b5a3c..882c03ccf 100644
+index 2695b5a3c..a129a009e 100644
 --- a/fs/data/write.c
 +++ b/fs/data/write.c
 @@ -1584,11 +1584,19 @@ static void init_append_extent(struct bch_write_op *op,
@@ -427,7 +513,7 @@ index 2695b5a3c..882c03ccf 100644
  	e->k.bversion	= version;
  
  	if (crc.csum_type ||
-@@ -1773,8 +1781,51 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
+@@ -1773,13 +1781,64 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
  
  	BUG_ON(bio_sectors(bio) != op->crc.compressed_size);
  
@@ -471,8 +557,8 @@ index 2695b5a3c..882c03ccf 100644
 +	 * scrub) would panic in the decode path below.  Such a key is copied as
 +	 * it stands, as the encoded-extent serving path does, or refused.
 +	 */
-+	const bool as_is_only = (op->flags & BCH_WRITE_encoded_only) ||
-+		((op->crc.live_size << 9) & (block_bytes(c) - 1));
++	const bool unaligned = (op->crc.live_size << 9) & (block_bytes(c) - 1);
++	const bool as_is_only = (op->flags & BCH_WRITE_encoded_only) || unaligned;
 +
 +	if (op->crc.live_size &&
 +	    (as_is_only
@@ -481,7 +567,21 @@ index 2695b5a3c..882c03ccf 100644
  	    op->crc.uncompressed_size <= c->opts.encoded_extent_max >> 9 &&
  	    op->crc.compressed_size <= wp->sectors_free &&
  	    (bch2_csum_type_is_encryption(op->crc.csum_type) ==
-@@ -1825,6 +1876,20 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
+ 	     bch2_csum_type_is_encryption(op->csum_type)) &&
+-	    (op->crc.compression_type == bch2_compression_opt_to_type(op->compression_opt) ||
++	    /*
++	     * An unaligned key goes as it stands whatever codec is now wanted:
++	     * it cannot be recompressed (see above), so refusing it for the
++	     * mismatch would not recompress it, it would leave it where it is -
++	     * and a move that has to happen (evacuating a device, a new target)
++	     * would then never complete.
++	     */
++	    (unaligned ||
++	     op->crc.compression_type == bch2_compression_opt_to_type(op->compression_opt) ||
+ 	     op->incompressible)) {
+ 		if (op->csum_type != op->crc.csum_type) {
+ 			if (!crc_is_compressed(op->crc)) {
+@@ -1825,6 +1884,20 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
  		return bch_err_throw(c, write_encoded_as_is);
  	}
  
@@ -502,7 +602,7 @@ index 2695b5a3c..882c03ccf 100644
  	/*
  	 * If the data is compressed and we couldn't write the entire extent as
  	 * is, we have to decompress it:
-@@ -2557,8 +2622,18 @@ again:
+@@ -2557,8 +2630,18 @@ again:
  						  op->watermark,
  						  op->flags,
  						  !io_in_flight ? &op->cl : NULL);
@@ -522,7 +622,7 @@ index 2695b5a3c..882c03ccf 100644
  			int ret2 = PTR_ERR_OR_ZERO(req) ?:
  			bch2_alloc_sectors_req(trans, req, op->write_point, &wp);
  
-@@ -2784,7 +2859,16 @@ CLOSURE_CALLBACK(bch2_write)
+@@ -2784,7 +2867,16 @@ CLOSURE_CALLBACK(bch2_write)
  	data_len = min_t(u64, bio->bi_iter.bi_size,
  			 op->new_i_size - (op->pos.offset << 9));
  
@@ -606,10 +706,10 @@ index 80563a04e..d73cfa473 100644
  
 diff --git a/fs/encoded_extent.c b/fs/encoded_extent.c
 new file mode 100644
-index 000000000..fd1ca278f
+index 000000000..373e744a4
 --- /dev/null
 +++ b/fs/encoded_extent.c
-@@ -0,0 +1,1359 @@
+@@ -0,0 +1,1380 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Encoded-extent serving for bcachefs.
@@ -1689,6 +1789,27 @@ index 000000000..fd1ca278f
 +	struct bch_fs *c = inode->i_sb->s_fs_info;
 +
 +	/*
++	 * Blocks smaller than a page are not served. With 512-byte blocks the
++	 * stored tail of a file written through the data service has been seen
++	 * to be wrong - zeros or what looks like uninitialised memory, in about
++	 * two runs of three, never at 4096 (doc/gotchas.md 49) - and it has not
++	 * been explained. bcachefs formats small devices with 512-byte blocks by
++	 * default, so this is reachable by formatting a small device and
++	 * exporting it. Until it is understood, no layout is offered for such a
++	 * filesystem and clients read and write through the MDS, which is
++	 * correct; the message says why, once.
++	 */
++	if (c->opts.block_size < PAGE_SIZE) {
++		pr_err_once("bcachefs: block size is %u bytes: the encoded-extent data "
++			    "service is not offered for blocks smaller than %lu (a "
++			    "wrong stored tail has been seen at 512; see doc/gotchas.md "
++			    "49). Clients will use the MDS. Reformat with "
++			    "--block_size=%lu for full service.\n",
++			    c->opts.block_size, PAGE_SIZE, PAGE_SIZE);
++		return 0;
++	}
++
++	/*
 +	 * A unit is read with one bio, and the bio vector pool stops at
 +	 * BIO_MAX_VECS pages: asking for more BUGs inside bvec_alloc(), in a
 +	 * request path, which takes the serving thread with it - the client
@@ -2046,6 +2167,45 @@ index d776d902a..d0c796478 100644
  	x(erasure_code,			u16,				\
  	  OPT_FS|OPT_INODE|OPT_FORMAT|OPT_MOUNT_OLD|OPT_RUNTIME,	\
  	  OPT_BOOL(),							\
+diff --git a/fs/util/darray.c b/fs/util/darray.c
+index 86467fd26..5c210813b 100644
+--- a/fs/util/darray.c
++++ b/fs/util/darray.c
+@@ -24,7 +24,7 @@ int __bch2_darray_resize_noprof(darray_char *d, size_t element_size, size_t new_
+ 			return -ENOMEM;
+ 
+ 		void *old = d->data;
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
++#if defined(__KERNEL__) && LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
+ 		void *new = likely(bytes < INT_MAX)
+ 			? kvmalloc_noprof(bytes, gfp)
+ 			: vmalloc_noprof(bytes);
+diff --git a/fs/util/util.c b/fs/util/util.c
+index b57f1bbef..a6fd20472 100644
+--- a/fs/util/util.c
++++ b/fs/util/util.c
+@@ -1031,7 +1031,7 @@ __cold void bch2_bio_to_text(struct printbuf *out, struct bio *bio)
+ 	prt_printf(out, "bi_iter.bi_sector\t%llu\n",	(u64) bio->bi_iter.bi_sector);
+ 	prt_printf(out, "bi_iter.bi_size\t%u\n",	bio->bi_iter.bi_size);
+ 	prt_printf(out, "bi_iter.bi_idx\t%u\n",		bio->bi_iter.bi_idx);
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
++#if !defined(__KERNEL__) || LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
+ 	prt_printf(out, "bi_iter.bi_bvec_done\t%u\n",	bio->bi_iter.bi_bvec_done);
+ #else
+ 	prt_printf(out, "bi_iter.bi_offset\t%u\n",	bio->bi_iter.bi_offset);
+diff --git a/fs/util/util.h b/fs/util/util.h
+index d7a864d1e..6e54d9d6d 100644
+--- a/fs/util/util.h
++++ b/fs/util/util.h
+@@ -84,7 +84,7 @@ static inline size_t buf_nr_bvecs(void *p, size_t len)
+ 
+ static inline void *bch2_kvmalloc_noprof(size_t n, gfp_t flags)
+ {
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
++#if defined(__KERNEL__) && LINUX_VERSION_CODE < KERNEL_VERSION(6,18,0)
+ 	void *p = unlikely(n >= INT_MAX)
+ 		? vmalloc_noprof(n)
+ 		: kvmalloc_noprof(n, flags & ~__GFP_ZERO);
 diff --git a/fs/vfs/buffered.c b/fs/vfs/buffered.c
 index 1c6df67d6..e54067682 100644
 --- a/fs/vfs/buffered.c
@@ -2130,7 +2290,7 @@ index da7e4028b..360a124b3 100644
  	.fh_to_dentry	= bch2_fh_to_dentry,
  	.fh_to_parent	= bch2_fh_to_parent,
 diff --git a/fs/vfs/fs.h b/fs/vfs/fs.h
-index a85ff92cc..4cc98048a 100644
+index a85ff92cc..9d7aeb65b 100644
 --- a/fs/vfs/fs.h
 +++ b/fs/vfs/fs.h
 @@ -13,7 +13,15 @@
@@ -2146,7 +2306,7 @@ index a85ff92cc..4cc98048a 100644
 + * backport instead: anything below 6.18.66, 6.18.0 itself included, has no
 + * accessors, while 6.18.66+, 6.19+ and later kernels all do.
 + */
-+#if LINUX_VERSION_CODE < KERNEL_VERSION(6,18,66)
++#if !defined(__KERNEL__) || LINUX_VERSION_CODE < KERNEL_VERSION(6,18,66)
  static inline unsigned inode_state_read(struct inode *inode)
  {
  	return inode->i_state;
@@ -2245,3 +2405,24 @@ index fab5a4bf4..2d5350a21 100644
  bool bch2_set_folio_dirty(struct bch_fs *,
  			  struct bch_inode_info *,
  			  struct folio *,
+diff --git a/include/linux/version.h b/include/linux/version.h
+new file mode 100644
+index 000000000..b68d256fc
+--- /dev/null
++++ b/include/linux/version.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_VERSION_H
++#define _LINUX_VERSION_H
++
++/*
++ * No kernel version in userspace: a check of one picks between kernel APIs,
++ * and here the API is these headers', whatever kernel the host has. Each
++ * check says which branch userspace takes, by __KERNEL__ - one that doesn't
++ * is a build error, a division by zero in #if, naming this.
++ */
++#define LINUX_VERSION_CODE	(1 / LINUX_VERSION_CODE_is_the_kernels_not_userspaces)
++
++#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + ((c) > 255 ? 255 : (c)))
++
++#endif /* _LINUX_VERSION_H */

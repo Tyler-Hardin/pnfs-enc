@@ -54,6 +54,15 @@
           # whether it still applies, without a kernel or a module.
           bcachefs-tools-src = src;
 
+          # The userspace tools - mkfs, fsck, `reconcile status` - from the same patched
+          # tree as the module. The fork changes reconcile logic that the module and
+          # the tools share, so the stock tools call the module's reconcile entries
+          # incorrect in fsck. (nixpkgs' own patch is carried by the fork.)
+          bcachefs-tools = pkgs.bcachefs-tools.overrideAttrs (_: {
+            inherit src;
+            patches = [ ];
+          });
+
           kernel = (import ./nix/kernel.nix { inherit pkgs; }).kernel;
           dsprobe = (import ./nix/kernel.nix { inherit pkgs; }).dsprobe;
           bcachefs-module = import ./nix/bcachefs-module.nix {

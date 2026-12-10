@@ -17,15 +17,25 @@
 let
   pnfs = import ../kernel.nix { inherit pkgs; };
 
+  patchedSrc = pkgs.applyPatches {
+    name = "bcachefs-tools-encoded-extent";
+    src = bcachefsTools.src;
+    patches = [ bcachefsTools.patch ];
+  };
+
   bcachefsModule = import ../bcachefs-module.nix {
     inherit pkgs;
     kernel = pnfs.kernel;
-    src = pkgs.applyPatches {
-      name = "bcachefs-tools-encoded-extent";
-      src = bcachefsTools.src;
-      patches = [ bcachefsTools.patch ];
-    };
+    src = patchedSrc;
   };
+
+  # The userspace that matches the module: the fork changes reconcile logic the
+  # two share, and with the stock tools `bcachefs fsck` calls the module's
+  # reconcile entries incorrect.
+  userspace = pkgs.bcachefs-tools.overrideAttrs (_: {
+    src = patchedSrc;
+    patches = [ ];
+  });
 in
 {
   key = "pnfs/backend";
@@ -36,5 +46,5 @@ in
 
   # dsprobe answers "is the data service up?" - the one question nfsd's own
   # tools cannot ask, since the service is not registered with rpcbind.
-  environment.systemPackages = [ pnfs.dsprobe ];
+  environment.systemPackages = [ pnfs.dsprobe userspace ];
 }

@@ -794,3 +794,56 @@ position in this list, and `nix/tests/` refers to them by number.
     to reproduce: `bcachefs format --block_size=512`, write 1 MiB + 1000 bytes
     through a pNFS mount, compare the last 1000 bytes.
 
+50. **The hand-kept patch file list failed a third time, and the test that caught
+    it was written for something else.** `dev/mkpatch.sh` built the kernel patch
+    from an explicit list of files "so that the patch's coverage is a decision
+    and not an accident". It was wrong for `fs/nfs/read.c` (gotcha 40), for
+    `fs/nfs/pnfs.c` (found in the 6.18.66 update), and now for `fs/nfsd/export.c`:
+    the one-line call that makes nfsd refuse a pnfs export naming a GSS flavour was
+    in the checkout, compiled when the tree was built, and was not in the
+    generated patch - while the function it calls, in a listed file, was, so the
+    symbol existed in the running kernel and nothing looked wrong. The only thing
+    that noticed was a test that mounts such an export and expects it refused; a
+    kprobe on the function showed it never ran. The list is gone. The patch is
+    `git diff baseline` over the whole tree, and the script refuses to run with an
+    untracked source file, the one thing a tree diff cannot see. The lesson is the
+    one in 40, stated harder: a clean build and a green suite prove the patch
+    applies and the tree is consistent, never that a given edit is in the patch;
+    only a test that *exercises the edit* does.
+
+51. **A key that cannot be recompressed must not be asked to be, and a move of it is a
+    copy.** Gotcha 43 stopped the kernel panicking when a mover reached a key that is not
+    whole blocks (every file written through the data service whose size is not a block
+    multiple has one at its tail). Two further things were left, and a test of the
+    *other* mover found both.
+
+    *Reconcile hot loop.* After a `background_compression` change, reconcile queues every
+    key whose codec differs from the wanted one. For the tail key that work cannot be
+    done - the write path refuses to decode it - and reconcile does not recognise the
+    error: `do_reconcile_extent()` logs it once, "skip it and continue", and leaves the
+    key in its work list, so the scan picks it up again at once. Measured:
+    `data_update_fail` climbing by about 3.4 million a second, the reconcile thread never
+    idle, and `reconcile status` showing 1 KiB of compression work pending for good. The
+    fix is not to ask: the two existing exemptions in `trigger.c` (unwritten and
+    incompressible data have nothing to recompress) get a third, `!bch2_bkey_live_whole_blocks()`,
+    and the evaluator in `work.c` follows the same helper.
+
+    *A move is a copy.* The "copy as it stands" gate in `bch2_write_prep_encoded_data()`
+    also required the key's codec to match the one now wanted. For an unaligned key that
+    cannot be fixed by recompressing, so the mismatch just made the move fail: after a
+    compression change, `bcachefs device evacuate` hung on the tail key. An unaligned
+    key is copied as it stands whatever codec is wanted.
+
+    *The userspace has to agree.* The reconcile predicate is shared between the module and
+    the tools, and the fork changed it, so the **stock** `bcachefs fsck` computes the old
+    answer and reports the module's (correct) entry as `extent_io_opts_not_set`. The test
+    VMs had stock tools, and the final fsck of `encoded-move` was the thing that said so.
+    The flake now builds the tools from the patched tree (`packages.bcachefs-tools`, and
+    the tests and the NixOS module use it). Carrying upstream's `adef3bf68` (the nixpkgs
+    patch for linux-headers 7.3) in the fork is what lets nixpkgs' own build apply to our
+    source: it touches the same line as the `i_state` gate in gotcha 41.
+
+    `encoded-move` covers all three: the whole-block file is recompressed, the tail key is
+    left alone, the pending work drains and the failure counter stays flat, and the
+    evacuation then completes.
+

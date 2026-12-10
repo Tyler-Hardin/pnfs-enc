@@ -37,7 +37,7 @@ let
   };
 
   kernelBed = import ./kernel-bed.nix { inherit pkgs lib src kmsan; };
-  inherit (kernelBed) patchedKernel linuxPackages bcachefsModule;
+  inherit (kernelBed) patchedKernel linuxPackages bcachefsModule bcachefsTools;
 
   # A userspace client for the data service (see dsprobe.c); rpcinfo cannot
   # talk to a program that is not registered with rpcbind, and the service
@@ -153,7 +153,7 @@ let
     # it needs the module only as a codec provider, and loading it on demand
     # when a layout names "bcachefs-zstd" is itself being tested.
     boot.extraModulePackages = [ bcachefsModule ];
-    environment.systemPackages = [ pkgs.nfs-utils pkgs.bcachefs-tools dsprobe closeopen randwr mmapwrite sizeclobber seqread pkgs.nftables pkgs.fio
+    environment.systemPackages = [ pkgs.nfs-utils bcachefsTools dsprobe closeopen randwr mmapwrite sizeclobber seqread pkgs.nftables pkgs.fio
       # fsx is not in the xfstests package's bin/, and it is the whole reason
       # for having it: random reads, writes, overwrites and truncates with
       # every read verified, and -f dropping the cache after each operation so
