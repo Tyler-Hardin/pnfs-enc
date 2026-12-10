@@ -66,6 +66,16 @@ let
         # objtool cannot unwind vmwgfx's hand-written assembly once KMSAN
         # instruments it ("unknown CFA base reg 0"), and the bed never runs it.
         DRM_VMWGFX = lib.mkForce lib.kernel.no;
+        # KFENCE samples ordinary allocations into guarded pages and flips their
+        # page-table bits; KMSAN does not track those bits' shadow, so every
+        # kfree() of a sampled object reports "uninit-value in kfence_protect_page"
+        # (the origin chain ends in native_set_pte <- kfence_unprotect, never in the
+        # code that freed). 245 of 395 reports in one run were that, all naming
+        # bch2_encoded_extent_write only because it is the busiest allocator on the
+        # server, and the check's rule - fail on a report naming this code - could
+        # not tell them from a real one. KFENCE is a sampling bug-finder KMSAN
+        # already out-reports.
+        KFENCE = lib.mkForce lib.kernel.no;
       };
 
       # The validator and the checks that turn a latent bug into a report. Every

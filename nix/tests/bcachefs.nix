@@ -715,7 +715,13 @@ pkgs.testers.nixosTest {
       # forces, is the state the short write/read-back fails in, so the bed's
       # client is made the same shape - most of its RAM dirty, most of the
       # rest in reclaim.
-      virtualisation.memorySize = 8192;
+      #
+      # Under KMSAN three quarters of the RAM is shadow and origin metadata
+      # (2096984 pages, 1497105 reserved, in the failing run), so the same bed has
+      # to be four times the size to be the same shape - otherwise the memory-
+      # pressure arm below is an out-of-memory panic (panic_on_oom) rather than the
+      # state it exists to produce.
+      virtualisation.memorySize = if kmsan then 32768 else 8192;
       boot.kernel.sysctl = {
         "vm.dirty_ratio" = 60;
         "vm.dirty_background_ratio" = 5;

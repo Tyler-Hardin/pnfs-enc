@@ -159,6 +159,13 @@ Open, needs a decision:
 - **Files written by an earlier build of the fork can hold sector-granular keys** (above): the owner is
   deciding; nothing was added for it.
 
+- **`ei_last_dirtied` is never initialised on a new inode** (upstream, found by KMSAN, gotcha 56).
+  `__bch2_new_inode` leaves it as slab garbage until a page is dirtied through a path that
+  sets it; `bch2_writepages` uses it as the write-point hash, so after an NFS truncate the
+  first writeback picks an arbitrary write point. Benign (only a hash slot) and one line to
+  fix, but in an upstream file, so left alone: it is the source of the allocator reports KMSAN
+  still lists.
+
 ### More tests
 
 Still not covered: reconnect and retry mid-request (the failure-mode test drops

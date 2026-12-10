@@ -1081,3 +1081,26 @@ position in this list, and `nix/tests/` refers to them by number.
     served filesystem is accepted; the same call at the unserved one, large and small, and a forged READ, are
     refused; the file is unchanged; no kernel complaint). A filesystem at 512-byte blocks has
     `unit_max() == 0` too, so a forged write there is refused now as well.
+
+56. **The KMSAN check failed for two reasons that were not bugs, and the first hid the second.**
+    A KMSAN VM has a quarter of its RAM: 2096984 pages, 1497105 of them reserved for
+    shadow and origin metadata, on the 8 GiB client. The suite's client is deliberately a
+    small box under memory pressure (`dirty_ratio` 60), so under KMSAN the arm that exists to
+    produce that state produced `panic_on_oom` instead, and the driver reported a
+    `BrokenPipe` - which looked like a test-harness failure, and was a kernel panic in the
+    log 60 lines above. The KMSAN client is now four times the size. Second, 245 of the first
+    run's 395 reports were `uninit-value in kfence_protect_page`, blamed on a `kfree()` in
+    `bch2_encoded_extent_write`, because that is the busiest allocator on the server and so
+    the likeliest to be sampled by KFENCE; their origin chains end in
+    `native_set_pte <- kfence_unprotect` and never in our code - KMSAN does not track the
+    shadow of the page-table bits KFENCE flips. The check's rule (fail on a report whose stack
+    names this code) could not tell them from a real one. KFENCE is off in the KMSAN
+    variant. With both changed: three nodes, 0 reports naming this code, no panic. What
+    remains is stock: the BPF trampoline's `bcmp`, a virtio use-after-free report, and
+    `bch2_alloc_sectors_req` reading the never-initialised `ei_last_dirtied` of a fresh inode
+    (stock `bch2_writepages` after an NFS truncate stores it into the allocator's write point,
+    which our encoded write then reads: its reports name our function but start in upstream's).
+    The lesson is the usual one about a check that fails for a reason other than the one it
+    exists to test: read the *first* failure, and when it is not about the thing under test,
+    fix the bed before trusting what the check says about the code.
+
