@@ -5,86 +5,139 @@
 # the 6.18 series, which is what the check below allows. A kernel minor or major
 # bump needs the patch regenerated and the check raised with it - that is the
 # one piece of version coupling this feature has.
-# kmsan: build this kernel with Clang and KMSAN, to find reads of
-# uninitialised memory in the code under test. It is not a boot option and not
-# a kernel patch - NixOS' kernels are GCC builds, and KMSAN instrumentation
-# exists only in Clang - so this is a from-source rebuild with a different
-# compiler. It roughly doubles memory use and slows the machine a lot, and it
-# is mutually exclusive with KASAN, KCSAN and PREEMPT_RT.
-{ pkgs, kmsan ? false }:
+#
+# THIS IS THE ONLY DEFINITION of the patched kernel. packages.kernel ships it,
+# nix/modules/backend.nix gives it to NixOS hosts, and every VM suite boots it:
+# nix/tests/kernel-bed.nix (bcachefs, encoded-limits, encoded-move, encoded-tls),
+# promote*, the module checks. A second copy that drifted by one option would be
+# a kernel that ships untested, so the flake check `kernel-identity` compares
+# their derivation paths at evaluation time and fails if they differ.
+#
+# `mkKernel` takes the variants that must differ, each for a stated reason, and
+# the DEFAULT (no arguments) is what ships. Nothing a headline suite boots uses
+# a non-default variant:
+#
+#   btrfsBuiltin  the btrfs *control* suite (nix/tests/btrfs.nix) builds btrfs in
+#                 (=y) rather than as a module, so the control's codec provider
+#                 is registered at boot, as the suite was written. The shipped
+#                 kernel keeps btrfs a module like nixpkgs' - an ordinary
+#                 distribution kernel has no reason to link it in. Not the
+#                 shipped kernel, and the one suite that runs it is the control.
+#   kmsan         a Clang/KMSAN debug build (the `bcachefs-kmsan` check). It
+#                 finds reads of uninitialised memory in the code under test,
+#                 is not a boot option or a patch - NixOS' kernels are GCC
+#                 builds and KMSAN instrumentation exists only in Clang - so it
+#                 is a from-source rebuild with a different compiler. It roughly
+#                 doubles memory use, slows the machine a lot, and is mutually
+#                 exclusive with KASAN, KCSAN and PREEMPT_RT. Debug only.
+#
+# The compiler cache (dev/ccache.nix) is opt-in through PNFS_CCACHE and is part
+# of the one definition: unset - the default, and what flake evaluation sees -
+# it adds nothing, so the derivation is the uncached one; set, every variant
+# compiles through it, shipped and tested alike.
+{ pkgs }:
 
 let
   inherit (pkgs) lib;
-  inherit (lib) kernel;
 
-  kmsanConfig = lib.optionalAttrs kmsan {
-    KMSAN = lib.kernel.yes;
-    KMSAN_CHECK_PARAM_RETVAL = lib.kernel.yes;
-    DEBUG_KERNEL = lib.kernel.yes;
-    # Kconfig gives KMSAN "depends on !KASAN && !KCSAN && !PREEMPT_RT".
-    KASAN = lib.mkForce lib.kernel.no;
-    KCSAN = lib.mkForce lib.kernel.no;
-    PREEMPT_RT = lib.mkForce lib.kernel.no;
-  };
+  ccache = import ../dev/ccache.nix { inherit pkgs lib; };
 
-  patched = pkgs.linuxPackages.kernel.override ({
-    kernelPatches = [
-      {
-        name = "pnfs-bcachefs-layout";
-        patch = ./patches/pnfs-layout-6.18.patch;
-      }
-    ];
+  mkKernel = { btrfsBuiltin ? false, kmsan ? false }:
+    let
+      kmsanConfig = lib.optionalAttrs kmsan {
+        KMSAN = lib.kernel.yes;
+        KMSAN_CHECK_PARAM_RETVAL = lib.kernel.yes;
+        DEBUG_KERNEL = lib.kernel.yes;
+        # Kconfig gives KMSAN "depends on !KASAN && !KCSAN && !PREEMPT_RT".
+        KASAN = lib.mkForce lib.kernel.no;
+        KCSAN = lib.mkForce lib.kernel.no;
+        PREEMPT_RT = lib.mkForce lib.kernel.no;
+        # KMSAN inflates stack frames, and the kernel's -Werror turns
+        # -Wframe-larger-than into a build failure all over drivers/. The
+        # warnings do not matter on a bed that boots headless on a serial
+        # console.
+        WERROR = lib.mkForce lib.kernel.no;
+        # objtool cannot unwind vmwgfx's hand-written assembly once KMSAN
+        # instruments it ("unknown CFA base reg 0"), and the bed never runs it.
+        DRM_VMWGFX = lib.mkForce lib.kernel.no;
+      };
 
-    # mkForce: the kernel config here is a module system, and the common config
-    # already sets some of these (NFS_FS to a module, for one); redefining one
-    # is a conflict, not an override.
-    structuredExtraConfig = with lib.kernel; {
-      # Client: NFSv4.1 with the encoded-extent layout driver.
-      NFS_FS = lib.mkForce yes;
-      NFS_V4 = lib.mkForce yes;
-      NFS_V4_1 = lib.mkForce yes;
-      PNFS_BCACHEFS_LAYOUT = lib.mkForce yes;
+      patched = pkgs.linuxPackages.kernel.override (ccache.override // {
+        kernelPatches = [
+          {
+            name = "pnfs-bcachefs-layout";
+            patch = ./patches/pnfs-layout-6.18.patch;
+          }
+        ];
 
-      # Server: nfsd with the same layout type and the data service it needs.
-      NFSD = lib.mkForce yes;
-      NFSD_V4 = lib.mkForce yes;
-      NFSD_PNFS = lib.mkForce yes;
-      NFSD_ENCODED_DS = lib.mkForce yes;
-      NFSD_BCACHEFS_LAYOUT = lib.mkForce yes;
+        # mkForce: the kernel config here is a module system, and the common
+        # config already sets some of these (NFS_FS to a module, for one);
+        # redefining one is a conflict, not an override.
+        structuredExtraConfig = with lib.kernel; {
+          # Client: NFSv4.1 with the encoded-extent layout driver. The stock
+          # layout drivers stay as the config has them (PNFS_FILE_LAYOUT and
+          # PNFS_FLEXFILE_LAYOUT are not overridable): which one a client uses
+          # is decided by what the *server* advertises, and the server below
+          # advertises only ours.
+          NFS_FS = lib.mkForce yes;
+          NFS_V4 = lib.mkForce yes;
+          NFS_V4_1 = lib.mkForce yes;
+          PNFS_BCACHEFS_LAYOUT = lib.mkForce yes;
 
-      # The other pNFS server layout types are off, and that is deliberate: a
-      # client offered two layout types for one export may not choose ours, and
-      # a bcachefs filesystem on a real device can look like a candidate for the
-      # block and SCSI types. If you export pNFS filesystems that need them,
-      # build a kernel without this block and pass the layout type explicitly.
-      NFSD_BLOCKLAYOUT = lib.mkForce no;
-      NFSD_SCSILAYOUT = lib.mkForce no;
-      NFSD_FLEXFILELAYOUT = lib.mkForce no;
-    } // kmsanConfig;
-  } // lib.optionalAttrs kmsan {
-    # nixpkgs' shared kernel config still lists options only GCC accepts, and
-    # KMSAN also turns off several hand-written assembly crypto drivers; the
-    # config stage fails on those rather than ignoring them.
-    stdenv = pkgs.llvmPackages.stdenv;
-    ignoreConfigErrors = true;
-    # KMSAN needs the kernel actually compiled by Clang. Setting the stdenv is
-    # not always enough for nixpkgs to notice, so say it the way a Clang kernel
-    # build does and let it be detected from there.
-    extraMakeFlags = [
-      "LLVM=1"
-      "CC=${pkgs.llvmPackages.clang}/bin/clang"
-      "LD=${pkgs.llvmPackages.lld}/bin/ld.lld"
-    ];
-  });
+          # Server: nfsd with the same layout type and the data service it needs.
+          NFSD = lib.mkForce yes;
+          NFSD_V4 = lib.mkForce yes;
+          NFSD_PNFS = lib.mkForce yes;
+          NFSD_ENCODED_DS = lib.mkForce yes;
+          NFSD_BCACHEFS_LAYOUT = lib.mkForce yes;
+
+          # The other pNFS server layout types are off, and that is deliberate:
+          # a client offered two layout types for one export may not choose
+          # ours, and a bcachefs filesystem on a real device can look like a
+          # candidate for the block and SCSI types. If you export pNFS
+          # filesystems that need them, build a kernel without this block and
+          # pass the layout type explicitly.
+          NFSD_BLOCKLAYOUT = lib.mkForce no;
+          NFSD_SCSILAYOUT = lib.mkForce no;
+          NFSD_FLEXFILELAYOUT = lib.mkForce no;
+
+          # btrfs is the control backend. A module, so its codec is a provider
+          # loaded on demand like any other and both backends can be present at
+          # once (the option cannot be disabled outright - BTRFS_FS_POSIX_ACL
+          # then becomes an "unused option" to kconfig); built in only for the
+          # control suite, which registers the codec at boot.
+          BTRFS_FS = lib.mkForce (if btrfsBuiltin then yes else module);
+
+          # TLS (xprtsec=) needs nothing here: nixpkgs sets TLS=m, and
+          # NET_HANDSHAKE (net/Kconfig) is `default y` whenever SUNRPC is on.
+          # That is how the encoded-tls suite boots this kernel unchanged.
+        } // kmsanConfig;
+      } // lib.optionalAttrs kmsan {
+        # nixpkgs' shared kernel config still lists options only GCC accepts,
+        # and KMSAN turns off several hand-written assembly crypto drivers; the
+        # config stage fails on those rather than ignoring them.
+        stdenv = pkgs.llvmPackages.stdenv;
+        ignoreConfigErrors = true;
+        # No explicit CC=/LD= here. nixpkgs takes the compiler from stdenv.cc,
+        # and the clang it gets that way is nix's wrapped one; naming the
+        # compiler in make flags as well collides with that wrapper, which
+        # passes -nostdlibinc and has clang reject it under -Werror.
+      });
+    in
+    {
+      kernel = patched;
+      linuxPackages = pkgs.linuxPackagesFor patched;
+
+      # Where the patch and the kernel package come from, for the modules' messages.
+      version = patched.version;
+    }
+    // lib.throwIfNot (lib.hasPrefix "6.18." patched.version)
+      "pnfs-encoded-extent: the kernel patch is generated for 6.18 (currently ${patched.version}). Regenerate it with dev/mkpatch.sh, or pin nixpkgs to a 6.18 release."
+      { };
 in
 {
-  kernel = patched;
-  linuxPackages = pkgs.linuxPackagesFor patched;
+  inherit mkKernel;
   dsprobe = pkgs.callPackage ./dsprobe.nix { };
-
-  # Where the patch and the kernel package come from, for the modules' messages.
-  version = patched.version;
-} //
-lib.throwIfNot (lib.hasPrefix "6.18." patched.version)
-  "pnfs-encoded-extent: the kernel patch is generated for 6.18 (currently ${patched.version}). Regenerate it with dev/mkpatch.sh, or pin nixpkgs to a 6.18 release."
-  { }
+}
+# The default variant, which is what ships: `(import ./kernel.nix { inherit pkgs; }).kernel`.
+// mkKernel { }

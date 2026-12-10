@@ -84,6 +84,43 @@ guess. An oversized request is safe: `nfs_pageio_reset_read_mds()` /
 re-coalesces at the MDS's own transfer size, and the pgio's page array is sized
 per request from `pg_count`.
 
+### The write rule: the key is the frame
+
+A unit a client writes becomes **one extent key that is exactly the frame, and the
+frame is exactly the request rounded up to a block**. Everything about a write's
+geometry follows from that and is stated once, in `linux/encoded_extent.h`
+(`encoded_extent_write_shape_valid()` and `encoded_extent_write_tail_ok()`):
+
+- the request starts on a block boundary, and the frame starts where it does -
+  there is no dead run in front of the file's bytes;
+- the frame is the request's length rounded up to a block, so the key is a whole
+  number of blocks (`crc.offset == 0`, `crc.live_size == crc.uncompressed_size`);
+- a request that ends *inside* a block makes a key that reaches to the block's end,
+  as upstream's own last block does, with **zeros** in the rest of it. That is the
+  file's contents only at or past the end of the file, so the service stores such a
+  request only if `req_offset + req_len >= max(bi_size, i_size)`, evaluated under
+  the inode lock that serialises it against every other writer; anything else is
+  refused (`-ENODATA`) and goes to the MDS.
+
+Why this and not a sector-granular key: upstream bcachefs never has a key that is
+not whole blocks, and a great deal of it (writeback's run builder, the movers,
+reconcile, the as-is write gate) assumes so. Ending a key at the request's last
+sector made each of those consumers a bug found by a failing test - gotchas 42, 43
+and 51. The rule removes the producer instead of patching the consumers.
+
+The client enforces the cheap half (`bc_write_pagelist()`): a request that does not
+start on a block, or ends inside one short of *its* idea of the end of the file, is
+declined to the MDS (`write_declined_start`, `write_declined_midfile`), and a unit
+is built from the request's own bytes only - the last unit of a tail request is
+copied into a zeroed buffer. The server enforces all of it, because the peer is not
+trusted (`bch2_encoded_write_unit()`): the client's idea of the end of the file can
+be stale. A sub-block write in the middle of a file therefore costs the MDS's
+read-modify-write; that is the price, and it is what upstream's own buffered path
+pays too.
+
+The zeros past the request's end cannot be verified by the service (the frame is
+compressed). That is the one trust assumption this adds; see `security.md`.
+
 ### The codec boundary
 
 The exporting filesystem owns the naming; the peer owns the implementation.

@@ -15,8 +15,8 @@ When touching this code, find the quantity below before reasoning about it.
 | sector | 512 | every on-disk length: `bkey.size`, every `crc.*_size`, `bpos.offset`, `bio.bi_sector` |
 | page | 4096 | page-cache and `args.pgbase` arithmetic |
 | block | `block_bytes(c)` | the granularity a key is described in, a checksum covers, and data is read and written in |
-| unit | the request range a write is for | the bytes of the file one key covers: `[req_offset & ~511, round_up(req_offset + req_len, 512))` |
-| frame | `desc.unit_len` / `crc.uncompressed_size` | the plaintext the codec produced, of which the key owns `crc.live_size` |
+| unit | the request range a write is for, rounded up to a block | the bytes of the file one key covers: `[req_offset, req_offset + round_up(req_len, block))`, which **is** the frame |
+| frame | `desc.unit_len` / `crc.uncompressed_size` | the plaintext the codec produced. On a write it is the key; on a read it is the plaintext a key's live range is a part of |
 
 ## The quantities
 
@@ -26,11 +26,11 @@ When touching this code, find the quantity below before reasoning about it.
 | `hdr->args.offset`, `.count`, `.pgbase` | bytes | NFS: offset is the first byte, pgbase its offset within `pages[0]` |
 | `io->offset`, `io->unit`, `io->left` | bytes | the layout driver's own bookkeeping |
 | `req_offset`, `req_len` (write) | bytes | the client: the request range the frame is for. The backend derives the key from these together with the frame |
-| write `desc.unit_offset`, `.unit_len` | bytes | the client: where the frame's plaintext begins and how long it is; the backend shifts them by 9 and aligns them against `block_bytes` |
+| write `desc.unit_offset`, `.unit_len` | bytes | the client: where the frame's plaintext begins (it must equal `req_offset`, on a block) and how long it is (it must be `req_len` rounded up to a block); `encoded_extent_write_shape_valid()` |
 | read `desc.unit_offset`, `.unit_len`, `.plain_offset` | bytes | the backend: the live range's start and length, and `crc.offset` converted to bytes |
 | `desc.compression` | a `BCH_COMPRESSION_TYPE_*` | translated from the wire's codec position by `encoded_ds_translate_codec()`, on either side |
 | read `desc.encrypted` | bool | the backend; a write has no such field, because a peer cannot ask for one |
-| the dead run before the request's first sector, and the request's end within the frame | bytes | `encoded_extent_unit_geometry()`, from `req_offset`/`req_len` and the frame - never off the wire |
+| the zeros between the request's end and its block's end | bytes | none: the client puts them in the frame, the service cannot see them (`doc/security.md`) |
 | offsets passed to the fops' `read`/`write` | bytes | `encoded_extent_ops` |
 | `len`, `padded_len` in `bch2_encoded_write_unit()` | bytes | `len` is the codec's frame; `padded_len = round_up(len, block_bytes(c))` |
 | `bio.bi_iter.bi_size` | bytes | `bio_sectors()` divides by 512 |
@@ -56,39 +56,36 @@ When touching this code, find the quantity below before reasoning about it.
 - Bytes at every interface; sectors only at the btree boundary, reached by
   `>> 9` and left by `<< 9`. Those shifts are the only correct crossings.
 - `crc.live_size` is not a free variable. It *is* `k->size` on the way out of
-  the btree, so what a reader can see is fixed by the key, and the frame's
-  remaining plaintext beyond it is padding.
-- The key does *not* cover `crc.uncompressed_size`. A frame is a whole number
-  of blocks and so reaches past the request at either end, but the file owns
-  only the request's sectors, so the key stops there and the rest of the frame
-  is dead. `bch2_write_prep_encoded_data()` stores a payload as it stands when
-  `crc.offset + crc.live_size <= crc.uncompressed_size` **and the caller set
-  `BCH_WRITE_encoded_only`** - the encoded-extent serving path, whose key
-  legitimately stops short of the frame it wrote. Every other
-  `BCH_WRITE_data_encoded` caller (chiefly the move path: rebalance, copygc)
-  keeps the stricter `crc.uncompressed_size == crc.live_size` upstream had,
-  because for that path a trimmed key is dead space to reclaim by
-  decompressing, not a shape to preserve - see gotcha 38.
-- So the only bytes the key names that the request did not send are the two
-  sub-sector runs at its ends. Those are the file's own bytes, read out of the
-  request's pages - which is why a request whose pages are not the file's page
-  cache is declined rather than padded, **and why one whose pages are the
-  cache but are not yet uptodate (`bc_write_padding_uptodate()`) is declined
-  the same way: "in the page cache" and "holds the file's actual bytes" are
-  not the same claim, and conflating them is gotcha 33** - and everything else
-  in the frame is dead and owed zeros past `i_size`.
+  the btree, so what a reader can see is fixed by the key.
+- **On a write the key is the frame.** `crc.offset == 0` and `crc.live_size ==
+  crc.uncompressed_size`, both whole blocks. A key may later be trimmed by an
+  overwrite (it then has `offset != 0` or `live_size < uncompressed_size`, still in
+  whole blocks) - that is the btree's own doing and is why a *read* descriptor
+  carries `plain_offset`. `bch2_write_prep_encoded_data()` stores a payload as it
+  stands only when `crc.uncompressed_size == crc.live_size` (upstream's own test),
+  and a payload for the serving path (`BCH_WRITE_encoded_only`) that is not that is
+  refused rather than decoded.
+- A key may extend up to `block_bytes - 1` bytes past `i_size`, in the last block,
+  with zeros there: upstream's own last block does too. The read side clips to
+  `i_size` (`bc_read_pagelist()`: `io->end = min(request end, i_size)`).
+- Sectors appear only at the btree boundary and in the raw read of a unit
+  (`ENCODED_EXTENT_SECTOR_SIZE`, the bio's addressing); nothing about a write's
+  geometry is in sectors, and nothing may end a key at one.
 - A unit is aligned to `block_bytes`, not to `unit_align` as such: the checks
   that matter compare against `block_bytes(c)`, which happens to equal the
   layout's `unit_align` on every filesystem tested, but is not the same claim.
 
 ## What the units caught
 
-- The key was assumed to cover `crc.uncompressed_size`, which made the frame's
+- A key was ended at the request's last *sector*, because that was the granule of
+  the arithmetic; the granule of a key is the block, and every consumer that
+  assumed it (gotchas 42, 43, 51) was a place the sector leaked. See gotcha 52.
+- (Historical: before the key became the frame, gotcha 52.) The key was assumed to cover `crc.uncompressed_size`, which made the frame's
   length and the file's ownership of it one quantity. They are not: the
   request's sectors are what the file owns, and a write whose key ran to the
   frame's end claimed up to a whole block of bytes it was never sent. Every bug
   in filling that padding was a bug in bytes the file did not own.
-- `crc.uncompressed_size` and `crc.live_size` were assumed independent. They
+- (Historical, same.) `crc.uncompressed_size` and `crc.live_size` were assumed independent. They
   are equal for every ordinary writer and `live_size` is really `k->size`, so a
   unit whose frame is longer than its key falls through the write-as-is gate
   and has its frame stored as plaintext.

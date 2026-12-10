@@ -89,12 +89,24 @@
           # is the same derivation for every profile, so a profile is another VM
           # run rather than another build.
           gce = { profile = "gce-network-storage"; };
+
+          # The headline suites, defined once: they are checks, and
+          # kernel-identity reads the kernel their nodes boot.
+          bcachefsSuite = import ./nix/tests/bcachefs.nix bcachefsArgs;
+          encodedLimits = import ./nix/tests/encoded-limits.nix { inherit pkgs src; lib = pkgs.lib; };
+          encodedMove = import ./nix/tests/encoded-move.nix { inherit pkgs src; lib = pkgs.lib; };
+          encodedTls = import ./nix/tests/encoded-tls.nix { inherit pkgs src; lib = pkgs.lib; };
+
+          # `<suite>.<node>` -> the kernel that node boots.
+          bootedBy = suite: test:
+            pkgs.lib.mapAttrs' (node: cfg: pkgs.lib.nameValuePair "${suite}.${node}"
+              cfg.boot.kernelPackages.kernel) test.nodes;
         in
         {
           btrfs = import ./nix/tests/btrfs.nix btrfsArgs;
           btrfs-gce-network-storage =
             import ./nix/tests/btrfs.nix (btrfsArgs // gce);
-          bcachefs = import ./nix/tests/bcachefs.nix bcachefsArgs;
+          bcachefs = bcachefsSuite;
           # The same bed with a Clang/KMSAN kernel, so a read of uninitialised
           # memory is reported as "BUG: KMSAN: uninit-value" rather than being
           # left to whatever the stack happened to hold. From-source and slow,
@@ -126,16 +138,42 @@
           # filesystem: refused past a hard limit, charged what the file holds,
           # and let through over data it already has. Two small filesystems and
           # the bcachefs suite's own kernel, so a boot and not a build.
-          encoded-limits = import ./nix/tests/encoded-limits.nix { inherit pkgs src; lib = pkgs.lib; };
-          # What a mover does with a key an encoded write made - one that is not
-          # whole blocks: written through the data service, then moved by
-          # evacuating its device. It used to panic the kernel.
-          encoded-move = import ./nix/tests/encoded-move.nix { inherit pkgs src; lib = pkgs.lib; };
+          encoded-limits = encodedLimits;
+          # Every key the data service makes is a whole number of blocks, whatever
+          # the shape of the write (aligned, tail at EOF, mid-file, unaligned,
+          # truncated and extended, a stale second writer, forged requests), and a
+          # mover - reconcile recompressing, evacuating a device - can move and
+          # recompress all of them.
+          encoded-move = encodedMove;
           # A mount that asked for transport security is not offered the plaintext
           # data service: a TLS mount and a plain one, the same bytes through each.
-          encoded-tls = import ./nix/tests/encoded-tls.nix { inherit pkgs src; lib = pkgs.lib; };
+          encoded-tls = encodedTls;
           bcachefs-module-c = import ./nix/checks/bcachefs-module-c.nix { inherit pkgs src; };
           bcachefs-module-rust = import ./nix/checks/bcachefs-module-rust.nix { inherit pkgs src; };
+
+          # The kernel that ships is the kernel that is tested: compares the
+          # derivation paths of packages.kernel and of what every node of the
+          # headline suites boots, at evaluation time, and fails if any differ.
+          # Builds nothing. (The btrfs control and bcachefs-kmsan are
+          # deliberate variants - see nix/kernel.nix - and are not compared.)
+          kernel-identity = import ./nix/checks/kernel-identity.nix {
+            inherit pkgs;
+            kernel = self.packages.${pkgs.stdenv.hostPlatform.system}.kernel;
+            booted =
+              bootedBy "bcachefs" bcachefsSuite
+              // bootedBy "encoded-limits" encodedLimits
+              // bootedBy "encoded-move" encodedMove
+              // bootedBy "encoded-tls" encodedTls;
+          };
+
+          # The NixOS modules evaluate (server with an export, client with a
+          # mount, both, neither) to a toplevel, with the shipped kernel and the
+          # fork's userspace. Evaluation only; builds nothing.
+          modules-eval = import ./nix/checks/modules-eval.nix {
+            inherit pkgs nixpkgs;
+            modules = { inherit (self.nixosModules) server client; };
+            kernel = self.packages.${pkgs.stdenv.hostPlatform.system}.kernel;
+          };
         });
     };
 }

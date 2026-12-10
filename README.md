@@ -28,15 +28,22 @@ service's RPC program number are unregistered and experimental.
 
 ## Status
 
-Verified by two NixOS VM suites that run a server, a client and a second client,
-and check the data path in both directions, the failure modes, durability across
-a server crash and coherence between two clients, plus a backend promote check,
-the emulation check and a C-only/Rust module build:
+Verified by NixOS VM suites (see [`doc/development.md`](doc/development.md) for the
+list: a server, a client and a second client checking the data path in both
+directions, the failure modes, durability across a server crash, coherence between
+two clients, quota and a full filesystem, an extent move over everything the service
+writes, and the TLS and kerberos refusals), plus a backend promote check, the
+emulation check and a C-only/Rust module build.
+
+Throughput, **measured on an earlier base (6.18.50, a KVM bed with virtio disks)
+and not asserted by any check** - the suites only require the figure to be
+positive, so re-measure on your hardware before relying on them:
 
 - **24 concurrent streams**, 16 MiB each: reads **2.3-2.7 GB/s** and writes
   **1.6-1.7 GB/s** through the data service, against **0.27-0.31 GB/s** for the
-  same files through the MDS. Single-stream buffered reads run about 2.5x the
-  MDS.
+  same files through the MDS (the bed itself tops out near 2 Gbit/s on the MDS
+  path, so the ratio is partly the bed). Single-stream buffered reads run about
+  2.5x the MDS.
 - The data service **saturates at its thread count** - it is the resource under a
   wide load, which is what `services.pnfsServer.threads` is for.
 - Failure modes are exercised, not asserted: an unreachable service (a read
@@ -46,33 +53,47 @@ the emulation check and a C-only/Rust module build:
 
 Not verified, and worth knowing before trusting it: real hardware (all numbers
 are KVM guests with virtio disks), memory pressure, architectures other than
-x86_64, kerberos mounts, and the data service's own COMMIT procedure.
+x86_64, and kerberos (refused at export time, not supported). The data service has no
+COMMIT procedure: each WRITE carries its stability level.
 [`TODO.md`](TODO.md) is the honest list.
 
 ## Using it
 
 Requires NixOS. The flake provides two modules and the packages.
 
-Server - one that already mounts a bcachefs filesystem at `/srv/export`:
+Both are NixOS modules for a host configuration. In a flake:
 
 ```nix
 {
   inputs.pnfs-encoded-extent.url = "github:you/pnfs-encoded-extent";
 
-  imports = [ inputs.pnfs-encoded-extent.nixosModules.server ];
-  services.pnfsServer = {
-    enable = true;
-    export = "/srv/export";
-    clients = [ "10.0.0.0/24" ];
-    threads = 32;
+  outputs = { nixpkgs, pnfs-encoded-extent, ... }: {
+    nixosConfigurations.fileserver = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        pnfs-encoded-extent.nixosModules.server
+        {
+          # a bcachefs filesystem mounted at /srv/export, which is yours to mount
+          services.pnfsServer = {
+            enable = true;
+            export = "/srv/export";
+            clients = [ "10.0.0.0/24" ];
+            threads = 32;
+          };
+        }
+      ];
+    };
   };
 }
 ```
 
 The module enables nfsd, adds the export with the flags the layout needs, opens
 the data service's port (which is *not* nfsd's port, and which nothing else
-opens), sets the service's thread count and port as kernel parameters, and loads
-the bcachefs module. It does not mount the filesystem; that is yours.
+opens), sets the service's thread count and port as kernel parameters, turns on
+NixOS's bcachefs support with the fork's module and the fork's userspace tools
+(not the stock ones - the fork changes logic the two share), and boots the patched
+kernel. It does not mount the filesystem; that is yours. Importing the module
+changes nothing until `services.pnfsServer.enable` is set.
 
 If the export's durable store is across a network and a local `promote_target`
 is configured, mount with `-o promote_on_write` to write new data to both: the
@@ -81,28 +102,34 @@ durable one. It is a mount option rather than a superblock option, so it changes
 nothing on disk and is the bcachefs side of the placement decision - see
 [`doc/design.md`](doc/design.md).
 
-Client:
+Client, in the same way:
 
 ```nix
-{
-  imports = [ inputs.pnfs-encoded-extent.nixosModules.client ];
-  services.pnfsClient = {
-    enable = true;
-    mounts."/mnt/data" = { server = "fileserver"; };
-  };
-}
+modules = [
+  pnfs-encoded-extent.nixosModules.client
+  {
+    services.pnfsClient = {
+      enable = true;
+      mounts."/mnt/data" = { server = "fileserver"; };
+    };
+  }
+];
 ```
 
-The client module carries the patched kernel and the codec provider - available
-but not loaded, because the client loads it on demand when a layout names its
-codec - and generates the mount with the options the layout needs (`vers=4.1`,
+With `services.pnfsClient.enable` the client carries the patched kernel and the codec
+provider - available but not loaded, because the client loads it on demand when a
+layout names its codec - and generates the mount with the options the layout needs (`vers=4.1`,
 `write=lazy`).
 
 Every consumer builds a kernel from source: the layout driver is in `fs/nfs`, so
 the patch has to be applied, and no binary cache has that. Expect a 20-40 minute
-build the first time, plus the bcachefs module.
+build the first time, plus the bcachefs module. It is the kernel the test suites
+boot, not a similar one: the flake's `kernel-identity` check fails if a suite's
+nodes use any other, and `modules-eval` evaluates the modules on every
+configuration they are meant for. (The btrfs control suite is the one deliberate
+exception, built with btrfs in the kernel.)
 
-Packages: `kernel`, `bcachefs-module`, `bcachefs-tools-src`, and `dsprobe` - an
+Packages: `kernel`, `bcachefs-module`, `bcachefs-tools` (the userspace from the same patched tree), `bcachefs-tools-src`, and `dsprobe` - an
 ops tool that asks the data service whether it is answering, which `rpcinfo`
 cannot do because the service is deliberately not registered with rpcbind.
 
@@ -120,7 +147,13 @@ cannot do because the service is deliberately not registered with rpcbind.
   deliberate: the alternative was serving a secure mount's file data over a plaintext side
   channel or over AUTH_UNIX.
 - **Format with `--block_size=4096`.** A filesystem with smaller blocks is not served
-  (`bcachefs format` picks 512 for a small device). See `doc/gotchas.md` 49.
+  (`bcachefs format` picks 512 for a small device). The bug that motivated this is fixed
+  (`doc/gotchas.md` 49); the check stays until a release lifts it.
+- **A write is stored encoded only if it can be one whole-block key.** The service stores a client's
+  frame as exactly the key (`doc/design.md`, "The write rule"): a write that does not start on a
+  block, or ends inside one short of the end of the file, goes to the MDS, which is correct and costs
+  the server the read-modify-write. NFS extends most partial writes to whole pages itself, so this
+  matters for a writer that has just opened a file whose pages are not cached.
 - **Every client needs the patched kernel**, and the bcachefs module has to
   match the kernel it was built against.
 

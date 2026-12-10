@@ -53,9 +53,26 @@ The data service does not invent authorization; it uses nfsd's own.
   ordinary NFS, on the TLS session, at full speed (`encoded-tls`).
 - **A filesystem with blocks smaller than a page is not served** (`unit_max` 0, so no
   layout is offered; the module says why once). At 512-byte blocks the stored tail of a file
-  written through the data service has been seen to be wrong and the cause is not known
-  (`doc/gotchas.md` 49). `bcachefs format` picks 512 for small devices; pass
-  `--block_size=4096`.
+  written through the data service was wrong; the cause has since been found and fixed (a
+  slab-object buffer in the client, `doc/gotchas.md` 49), and the check is kept until a
+  release decides to lift it. `bcachefs format` picks 512 for small devices; pass
+  `--block_size=4096` for service today.
+
+## What a write's frame is trusted for
+
+A WRITE stores a client-built frame as one extent key that is exactly the frame
+(`doc/design.md`, "The write rule"). The service refuses any call whose shape is not
+that, so a peer cannot make the filesystem hold a key that is not a whole number
+of blocks (`encoded-move` sends forged requests to check). What it *cannot* check is
+the frame's contents: when a request ends inside a block, the frame carries zeros
+between the request's end and the block's, and the service cannot see them without
+decoding. A peer that puts something else there makes those bytes appear in the
+file if it is later extended past that point without being written (a truncate up,
+a sparse write). That is the same trust the frame's data already needs, and it
+crosses no boundary: the bytes sit in a file the peer was allowed to write, in the
+range it could have written directly by writing past the end. The service never
+decodes a peer's frame to check, which is the point of the path. The reference
+client always zero-fills.
 
 ## What the filesystem half guarantees
 

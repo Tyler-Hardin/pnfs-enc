@@ -115,6 +115,12 @@ in
     # export mounts the filesystem, so the module is loaded from boot, and the
     # kernel parameters below belong to the object it is linked into.
     boot.kernelModules = [ "bcachefs" ];
+    # A server serves a bcachefs filesystem, so NixOS' bcachefs support is on
+    # whether or not a `fileSystems` entry says so (the export may be mounted by
+    # hand): the helpers and units then come from `boot.bcachefs.package`, which
+    # ../backend.nix points at the fork's userspace and module rather than the
+    # stock ones.
+    boot.supportedFilesystems.bcachefs = true;
     boot.kernelParams = [
       "nfsd.encoded_ds_port=${toString cfg.port}"
     ] ++ optional (cfg.threads != null) "nfsd.encoded_ds_nthreads=${toString cfg.threads}";

@@ -245,35 +245,6 @@ index 81958ace5..5c0a662b5 100644
  	req->watermark			= watermark;
  	req->flags			= flags;
  	req->devs_have			= devs_have;
-diff --git a/fs/data/extents.h b/fs/data/extents.h
-index da5548bad..2ec2187e8 100644
---- a/fs/data/extents.h
-+++ b/fs/data/extents.h
-@@ -608,6 +608,24 @@ static inline struct bch_devs_list bch2_bkey_devs(const struct bch_fs *c, struct
- 	return ret;
- }
- 
-+/*
-+ * Is the key's live range a whole number of blocks?  Upstream's keys always are.
-+ * The encoded-extent write ends a key where its request's data ends, to the sector
-+ * (bch2_encoded_write_unit()), so a file written through the data service has a key
-+ * that is not at its tail, and any extent an encoded write overwrites part of is
-+ * split into such pieces.
-+ *
-+ * Such a key cannot be decompressed and written back: the plaintext is live_size
-+ * sectors and bch2_write_extent() takes whole blocks only (see
-+ * bch2_write_prep_encoded_data(), which refuses it).  So it cannot be recompressed
-+ * either, and reconcile must not ask - a compression change it cannot make is not
-+ * work that fails once, it is work that is picked up again at once, forever.
-+ */
-+static inline bool bch2_bkey_live_whole_blocks(const struct bch_fs *c, struct bkey_s_c k)
-+{
-+	return !(((u64) k.k->size << 9) & (block_bytes(c) - 1));
-+}
-+
- bool bch2_bkey_is_incompressible(const struct bch_fs *, struct bkey_s_c);
- void bch2_bkey_propagate_incompressible(const struct bch_fs *, struct bkey_i *, struct bkey_s_c);
- 
 diff --git a/fs/data/extents_types.h b/fs/data/extents_types.h
 index 9e717a8eb..794f70c89 100644
 --- a/fs/data/extents_types.h
@@ -426,39 +397,6 @@ index b74750c82..e642ccd0e 100644
  
  	if (likely(decode))
  		if (crc_is_compressed(pick.crc) ||
-diff --git a/fs/data/reconcile/trigger.c b/fs/data/reconcile/trigger.c
-index f1357fd21..152364a64 100644
---- a/fs/data/reconcile/trigger.c
-+++ b/fs/data/reconcile/trigger.c
-@@ -549,7 +549,13 @@ static int bch2_bkey_needs_reconcile(struct btree_trans *trans, struct bkey_s_c
- 			bkey_s_c_to_stripe(k).v->needs_reconcile;
- 	}
- 
--	if (unwritten || incompressible)
-+	/*
-+	 * A key that cannot be recompressed does not need it: unwritten and
-+	 * incompressible data have nothing to recompress, and a key that is not
-+	 * whole blocks cannot be decoded and written back (see
-+	 * bch2_bkey_live_whole_blocks()).
-+	 */
-+	if (unwritten || incompressible || !bch2_bkey_live_whole_blocks(c, k))
- 		r.need_rb &= ~BIT(BCH_RECONCILE_background_compression);
- 
- 	if (unwritten)
-diff --git a/fs/data/reconcile/work.c b/fs/data/reconcile/work.c
-index 6949c68d4..7470fae95 100644
---- a/fs/data/reconcile/work.c
-+++ b/fs/data/reconcile/work.c
-@@ -648,7 +648,8 @@ skip_ec:
- 				data_opts->ptrs_kill |= ptr_bit;
- 
- 			if ((r->need_rb & BIT(BCH_RECONCILE_background_compression)) &&
--			    p.crc.compression_type != compression_type)
-+			    p.crc.compression_type != compression_type &&
-+			    bch2_bkey_live_whole_blocks(c, k))
- 				data_opts->ptrs_kill |= ptr_bit;
- 
- 			if ((r->need_rb & BIT(BCH_RECONCILE_background_target)) &&
 diff --git a/fs/data/update.c b/fs/data/update.c
 index 5ddf7da8c..bdbbbfc5a 100644
 --- a/fs/data/update.c
@@ -488,100 +426,10 @@ index 5ddf7da8c..bdbbbfc5a 100644
  	for_each_set_bit(i, devs.d, BCH_SB_MEMBERS_MAX) {
  		if (bch2_dev_list_has_dev(*devs_have, i))
 diff --git a/fs/data/write.c b/fs/data/write.c
-index 2695b5a3c..a129a009e 100644
+index 2695b5a3c..548df38b8 100644
 --- a/fs/data/write.c
 +++ b/fs/data/write.c
-@@ -1584,11 +1584,19 @@ static void init_append_extent(struct bch_write_op *op,
- {
- 	struct bch_fs *c = op->c;
- 
--	op->pos.offset += crc.uncompressed_size;
-+	/*
-+	 * The live range, not the frame: an encoded extent may carry bytes
-+	 * before the live range that nothing reads, and the key covers only
-+	 * what the file owns. crc.offset says where the live range starts
-+	 * inside the frame, and it is the position that accounts for it.
-+	 */
-+	u32 live = crc.live_size ?: crc.uncompressed_size;
-+
-+	op->pos.offset += live;
- 
- 	struct bkey_i_extent *e = bkey_extent_init(op->insert_keys.top);
- 	e->k.p		= op->pos;
--	e->k.size	= crc.uncompressed_size;
-+	e->k.size	= live;
- 	e->k.bversion	= version;
- 
- 	if (crc.csum_type ||
-@@ -1773,13 +1781,64 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
- 
- 	BUG_ON(bio_sectors(bio) != op->crc.compressed_size);
- 
--	/* Can we just write the entire extent as is? */
--	if (op->crc.uncompressed_size == op->crc.live_size &&
-+	/*
-+	 * Can we just write the entire extent as is?
-+	 *
-+	 * BCH_WRITE_encoded_only - the encoded-extent serving path - may say
-+	 * yes when the live range is only a *prefix* of the frame: an
-+	 * encoded write's key stops where the request's data stopped, which
-+	 * can be short of the frame's own length (see
-+	 * encoded_extent_unit_geometry()), and copying that trimmed key
-+	 * as-is rather than decompressing is the entire point of
-+	 * BCH_WRITE_encoded_only - decompressing here would be the server
-+	 * doing the codec work this path exists to avoid.
-+	 *
-+	 * Every other caller - chiefly the move path (rebalance, copygc,
-+	 * backpointer fsck repair; fs/data/update.c), which also sets
-+	 * BCH_WRITE_data_encoded but never BCH_WRITE_encoded_only - keeps the
-+	 * original, stricter requirement that the live range be the *whole*
-+	 * frame. A key can already be shorter than its frame by the time the
-+	 * move path reads it (an encoded write's key, trimmed again by a
-+	 * later write into part of it), and for that path the dead space is
-+	 * not something to perpetuate: falling through below decompresses
-+	 * and recompresses it, which is what reclaims the space a trimmed
-+	 * frame wastes. Loosening this gate for every data_encoded caller
-+	 * once meant no trimmed encoded extent was ever recompacted by
-+	 * rebalance or copygc again - every unit this workload writes is a
-+	 * partial frame by construction (the padding described above), so
-+	 * that quietly turned into permanent space amplification rather than
-+	 * a one-off.
-+	 */
-+	/*
-+	 * A key whose live range is not a whole number of blocks cannot be
-+	 * decompressed and written back: the plaintext is live_size sectors, and
-+	 * bch2_write_extent() takes whole blocks only (it BUG()s on anything
-+	 * else).  Encoded writes make such keys - a key ends where the request's
-+	 * data ends, to the sector, see bch2_encoded_write_unit() - and upstream
-+	 * never does, so a mover that reaches one (copygc, rebalance, evacuate,
-+	 * scrub) would panic in the decode path below.  Such a key is copied as
-+	 * it stands, as the encoded-extent serving path does, or refused.
-+	 */
-+	const bool unaligned = (op->crc.live_size << 9) & (block_bytes(c) - 1);
-+	const bool as_is_only = (op->flags & BCH_WRITE_encoded_only) || unaligned;
-+
-+	if (op->crc.live_size &&
-+	    (as_is_only
-+	     ? op->crc.offset + op->crc.live_size <= op->crc.uncompressed_size
-+	     : op->crc.live_size == op->crc.uncompressed_size) &&
- 	    op->crc.uncompressed_size <= c->opts.encoded_extent_max >> 9 &&
- 	    op->crc.compressed_size <= wp->sectors_free &&
- 	    (bch2_csum_type_is_encryption(op->crc.csum_type) ==
- 	     bch2_csum_type_is_encryption(op->csum_type)) &&
--	    (op->crc.compression_type == bch2_compression_opt_to_type(op->compression_opt) ||
-+	    /*
-+	     * An unaligned key goes as it stands whatever codec is now wanted:
-+	     * it cannot be recompressed (see above), so refusing it for the
-+	     * mismatch would not recompress it, it would leave it where it is -
-+	     * and a move that has to happen (evacuating a device, a new target)
-+	     * would then never complete.
-+	     */
-+	    (unaligned ||
-+	     op->crc.compression_type == bch2_compression_opt_to_type(op->compression_opt) ||
- 	     op->incompressible)) {
- 		if (op->csum_type != op->crc.csum_type) {
- 			if (!crc_is_compressed(op->crc)) {
-@@ -1825,6 +1884,20 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
+@@ -1825,6 +1825,20 @@ static noinline int bch2_write_prep_encoded_data(struct bch_write_op *op, struct
  		return bch_err_throw(c, write_encoded_as_is);
  	}
  
@@ -594,7 +442,7 @@ index 2695b5a3c..a129a009e 100644
 +	 * failure; anything else means the caller's payload is not legal, and
 +	 * is refused.
 +	 */
-+	if (as_is_only)
++	if (op->flags & BCH_WRITE_encoded_only)
 +		return op->crc.compressed_size > wp->sectors_free
 +			? bch_err_throw(c, data_write_need_fresh_buckets)
 +			: bch_err_throw(c, data_write_encoded_not_whole_extent);
@@ -602,7 +450,7 @@ index 2695b5a3c..a129a009e 100644
  	/*
  	 * If the data is compressed and we couldn't write the entire extent as
  	 * is, we have to decompress it:
-@@ -2557,8 +2630,18 @@ again:
+@@ -2557,8 +2571,18 @@ again:
  						  op->watermark,
  						  op->flags,
  						  !io_in_flight ? &op->cl : NULL);
@@ -622,7 +470,7 @@ index 2695b5a3c..a129a009e 100644
  			int ret2 = PTR_ERR_OR_ZERO(req) ?:
  			bch2_alloc_sectors_req(trans, req, op->write_point, &wp);
  
-@@ -2784,7 +2867,16 @@ CLOSURE_CALLBACK(bch2_write)
+@@ -2784,7 +2808,16 @@ CLOSURE_CALLBACK(bch2_write)
  	data_len = min_t(u64, bio->bi_iter.bi_size,
  			 op->new_i_size - (op->pos.offset << 9));
  
@@ -706,10 +554,10 @@ index 80563a04e..d73cfa473 100644
  
 diff --git a/fs/encoded_extent.c b/fs/encoded_extent.c
 new file mode 100644
-index 000000000..373e744a4
+index 000000000..f9852a681
 --- /dev/null
 +++ b/fs/encoded_extent.c
-@@ -0,0 +1,1380 @@
+@@ -0,0 +1,1445 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Encoded-extent serving for bcachefs.
@@ -1343,35 +1191,28 @@ index 000000000..373e744a4
 +	u8 want_csum;
 +	unsigned nr_vecs;
 +	size_t padded_len;
-+	u64 unencoded_offset, valid_len;
 +	int ret;
 +
 +	/*
-+	 * What is being stored is a whole, block-aligned frame, and the request
-+	 * range it is for has to be inside it.
++	 * THE RULE (encoded_extent_write_shape_valid(), which states it once):
++	 * the key is the frame. The request starts on a block, the frame starts
++	 * where the request does and is the request rounded up to a block, so the
++	 * key this makes is a whole number of blocks - the only kind the rest of
++	 * the filesystem (writeback, the movers, reconcile) knows how to handle,
++	 * and the kind upstream's own writes make. Nothing here ever names a byte
++	 * the peer did not send except the zeros of the last block, below.
 +	 *
-+	 * The frame is a whole number of blocks - that is the granule a key's
-+	 * lengths are in - so it reaches past the request at either end. Which
-+	 * of those bytes are the file's is what @req_offset/@req_len say, and
-+	 * they are the only place that says it: the geometry the key needs is
-+	 * derived from the two halves of the call together
-+	 * (encoded_extent_unit_geometry()), so there is one computation of it
-+	 * rather than two that have to be kept in step. A key that names bytes
-+	 * the peer never sent is invisible everywhere else, and the write
-+	 * succeeds with the wrong bytes being the file's.
++	 * An overflow-safe bound on the range comes first: req_offset + req_len
++	 * is used below.
 +	 */
-+	if (!encoded_extent_range_valid(req_offset, req_len, desc) ||
-+	    !len || !req_len ||
-+	    (desc->unit_offset & (block_bytes(c) - 1)) ||
-+	    (desc->unit_len & (block_bytes(c) - 1)) ||
-+	    desc->unit_len > c->opts.encoded_extent_max ||
++	if (!len ||
 +	    req_offset > MAX_LFS_FILESIZE ||
-+	    req_len > MAX_LFS_FILESIZE - req_offset) {
++	    req_len > MAX_LFS_FILESIZE - req_offset ||
++	    desc->unit_len > c->opts.encoded_extent_max ||
++	    !encoded_extent_write_shape_valid(req_offset, req_len,
++					      block_bytes(c), desc)) {
 +		return bch_err_throw(c, encoded_bad_size);
 +	}
-+
-+	encoded_extent_unit_geometry(req_offset, req_len, desc,
-+				     &unencoded_offset, &valid_len);
 +
 +	/*
 +	 * A codec that did not shrink the unit has nothing to offload, and a
@@ -1402,6 +1243,29 @@ index 000000000..373e744a4
 +		return bch_err_throw(c, encoded_no_extent);
 +	}
 +
++	/*
++	 * A request that ends inside a block makes a key that reaches past it to
++	 * the block's end, with the frame's zeros there. That is the file's
++	 * contents only if the file ends at or before the request does: the bytes
++	 * past the end of a file in its last block are zeros (truncate zeroes
++	 * them, every write of a last block carries them), and data past the
++	 * request would be overwritten with zeros.
++	 *
++	 * The size is the larger of the btree's and the VFS inode's: the VFS
++	 * size runs ahead of the btree's while there is dirty data in the page
++	 * cache, and that data is the file's. This is evaluated under the
++	 * inode's lock, which the caller takes exclusively for exactly these
++	 * requests (bch2_encoded_extent_write()), so nothing - a buffered or
++	 * direct write, a truncate, another encoded write - changes the size
++	 * between this check and the write below. bi_size read above is the
++	 * btree's, current for the same reason.
++	 */
++	if (!encoded_extent_write_tail_ok(req_offset, req_len, block_bytes(c),
++					  max_t(u64, inode_u.bi_size,
++						i_size_read(&inode->v)))) {
++		return bch_err_throw(c, encoded_bad_size);
++	}
++
 +	bch2_inode_opts_get_inode(c, &inode_u, &io_opts);
 +
 +	/*
@@ -1427,32 +1291,17 @@ index 000000000..373e744a4
 +	crc.compression_type	= desc->compression;
 +	crc.compressed_size	= padded_len >> 9;
 +	/*
-+	 * The frame is the whole unit; the key is only the sectors the request
-+	 * owns.
-+	 *
-+	 * The frame has to be desc->unit_len bytes of plaintext: that is what
-+	 * the codec produced and what uncompressed_size has to say for any
-+	 * reader, local or peer, to decode it. Nothing says the *key* has to
-+	 * cover all of it. The request's data ends at valid_len, so the key
-+	 * ends at the request's last sector: crc.offset is where the file's
-+	 * bytes begin inside the frame and live_size is how many the file
-+	 * owns. Ending the key with the data is what stops a write from
-+	 * reaching into pages it was never given - whatever the client put in
-+	 * the frame past that point (and it has to put something there) is
-+	 * dead, and a later write to those bytes trims or replaces a key that
-+	 * stops where the data does rather than one that reaches over it.
-+	 *
-+	 * live_size rounds up to a sector because a key's lengths are in
-+	 * sectors: at most 511 bytes of the request's last sector are named
-+	 * that the request did not itself carry, and filling exactly those
-+	 * from the file is what the client is told to do. It can never exceed
-+	 * uncompressed_size - unit_len is block aligned (checked above), so a
-+	 * valid_len at or below it rounds up to at most unit_len.
++	 * The key is the frame: it covers all of the plaintext the codec
++	 * produced, from the start of the frame. crc.offset is zero and live_size
++	 * is uncompressed_size - both a whole number of blocks, because the
++	 * frame is (checked above) - so the as-is write gate in
++	 * bch2_write_prep_encoded_data() is upstream's own
++	 * (live_size == uncompressed_size) and a payload that is not that is
++	 * refused there rather than stored.
 +	 */
 +	crc.uncompressed_size	= desc->unit_len >> 9;
-+	crc.live_size		= (round_up(valid_len, ENCODED_EXTENT_SECTOR_SIZE) -
-+				   unencoded_offset) >> 9;
-+	crc.offset		= unencoded_offset >> 9;
++	crc.live_size		= crc.uncompressed_size;
++	crc.offset		= 0;
 +	crc.nonce		= 0;
 +	crc.csum_type		= want_csum;
 +
@@ -1517,25 +1366,24 @@ index 000000000..373e744a4
 +	 * of partially filled buckets the allocator cannot retire, and a
 +	 * whole-extent write that keeps needing fresh buckets. One write point
 +	 * per inode packs a file's units into a bucket that fills and retires
-+	 * cleanly. Two writes to one inode cannot overlap anyway:
-+	 * bch2_encoded_extent_write() holds bch2_pagecache_block() across the
-+	 * whole write.
++	 * cleanly. (Writes to one inode may overlap in time - see
++	 * bch2_encoded_extent_write() for what is and is not excluded - and
++	 * that is fine for a write point, which is a shared allocation cursor.)
 +	 */
 +	op->write_point		= writepoint_hashed((unsigned long) inode);
 +	op->subvol		= inum.subvol;
-+	op->pos			= POS(inum.inum, (desc->unit_offset +
-+					       unencoded_offset) >> 9);
++	op->pos			= POS(inum.inum, req_offset >> 9);
 +	/*
 +	 * Never shrink: a write in the middle of a file must not truncate it,
 +	 * and a write past the end must extend it. The unit is block-aligned by
 +	 * the check above, which also keeps this out of the small-write inline
 +	 * path - the payload is packed data, not plaintext.
-+	 */
-+	/*
++	 *
 +	 * The file's size is where the peer's data ends, which is the frame's
-+	 * length only when the request filled a whole block. Taking the frame's
-+	 * length here would leave every file written by a partial unit longer
-+	 * than it was written.
++	 * length only when the request filled a whole block. The key may end up
++	 * to a block past it, with zeros between (as upstream's own last block
++	 * does); taking the frame's length here would leave every file written
++	 * by a partial unit longer than it was written.
 +	 */
 +	op->new_i_size		= max_t(u64, inode_u.bi_size,
 +					 req_offset + req_len);
@@ -1741,6 +1589,71 @@ index 000000000..373e744a4
 +}
 +
 +/*
++ * What serialises an encoded write against the inode's other writers.
++ *
++ * bch2_pagecache_block() is NOT enough, and an earlier comment here that said
++ * it keeps two writes to one inode from overlapping was wrong: the two-state
++ * lock is shared among everything that takes the "block" side (encoded writes,
++ * direct writes, truncate, fallocate), and it only excludes the "add" side -
++ * the window between a buffered write's write_begin and write_end (and page
++ * faults and cache fills). So under it alone another encoded write, a direct
++ * write or a truncate runs concurrently with this one.
++ *
++ * What a write needs depends on its shape (encoded_extent_write_shape_valid()):
++ *
++ *   - a request that ends on a block boundary makes a key that is exactly
++ *     what it carries. It takes i_rwsem *shared*: that excludes buffered
++ *     writes, truncate, fallocate and extending direct writes - everything
++ *     that takes i_rwsem exclusively - while encoded writes to different
++ *     units of one file still run in parallel, which is what makes a wide
++ *     write fast. Racing another write to the same range is last-writer-wins,
++ *     as it is for any two unlocked writers of one range.
++ *
++ *   - a request that ends inside a block makes a key that reaches to the
++ *     block's end with zeros, so it is correct only if the file ends at or
++ *     before the request's end and stays that way until the key is in
++ *     (encoded_extent_write_tail_ok(), checked in bch2_encoded_write_unit()).
++ *     That has to hold against every other writer, the shared kind included
++ *     (another encoded write to a later unit extends the file; one to the
++ *     same block overwrites it), so it takes i_rwsem *exclusively*. These are
++ *     the last unit of a file's tail: one per request that ends mid-block,
++ *     never the bulk of a write.
++ *
++ * The lock order is i_rwsem, then the pagecache lock - the order truncate and
++ * the buffered write path take them in. Everything under the locks is the
++ * btree update and the data's I/O; the durability sync is after they are
++ * dropped, so a slow device does not hold up the file's other writers.
++ */
++static int bch2_encoded_extent_write_locked(struct bch_fs *c,
++					    struct bch_inode_info *inode,
++					    u64 req_offset, u64 req_len,
++					    const void *src, size_t len,
++					    const struct encoded_extent_write_desc *desc)
++{
++	/*
++	 * The unit is written into the btree, not through the page cache, so
++	 * every folio cached for the range is stale the moment it lands. This is
++	 * what O_DIRECT invalidates for and for the same reason: without it a
++	 * reader that goes through the cache - a local one, or the MDS serving
++	 * a READ from this node - is handed the old contents of a file that has
++	 * already changed. Holding the pagecache block keeps a concurrent
++	 * buffered write from re-dirtying the range behind the invalidation.
++	 */
++	guard(bch2_pagecache_block)(inode);
++	if (unlikely(inode->v.i_mapping->nrpages)) {
++		int ret = bch2_write_invalidate_inode_pages_range(inode->v.i_mapping,
++					desc->unit_offset,
++					desc->unit_offset + desc->unit_len - 1);
++		if (ret)
++			return ret;
++	}
++
++	return bch2_encoded_err(
++		bch2_encoded_write_unit(c, inode, req_offset, req_len, src, len,
++					desc));
++}
++
++/*
 + * Store the encoded unit. A successful write has reached the btree and the
 + * journal, not the disk, which is what the sync that follows settles: see
 + * encoded_extent_sync().
@@ -1754,29 +1667,24 @@ index 000000000..373e744a4
 +{
 +	struct bch_fs *c = file_inode(file)->i_sb->s_fs_info;
 +	struct bch_inode_info *inode = to_bch_ei(file_inode(file));
++	/* Not validated yet - this only picks a lock, and the shape check
++	 * inside the unit write refuses anything malformed. */
++	bool tail = (req_offset + req_len) & (block_bytes(c) - 1);
 +	int ret;
 +
-+	/*
-+	 * The unit is written into the btree, not through the page cache, so
-+	 * every folio cached for the range is stale the moment it lands. This is
-+	 * what O_DIRECT invalidates for and for the same reason: without it a
-+	 * reader that goes through the cache - a local one, or the MDS serving
-+	 * a READ from this node - is handed the old contents of a file that has
-+	 * already changed. Holding the pagecache block keeps a concurrent
-+	 * buffered write from re-dirtying the range behind the invalidation.
-+	 */
-+	guard(bch2_pagecache_block)(inode);
-+	if (unlikely(inode->v.i_mapping->nrpages)) {
-+		ret = bch2_write_invalidate_inode_pages_range(inode->v.i_mapping,
-+					desc->unit_offset,
-+					desc->unit_offset + desc->unit_len - 1);
-+		if (ret)
-+			return ret;
-+	}
++	if (tail)
++		inode_lock(&inode->v);
++	else
++		inode_lock_shared(&inode->v);
 +
-+	ret = bch2_encoded_err(
-+		bch2_encoded_write_unit(c, inode, req_offset, req_len, src, len,
-+					desc));
++	ret = bch2_encoded_extent_write_locked(c, inode, req_offset, req_len,
++					       src, len, desc);
++
++	if (tail)
++		inode_unlock(&inode->v);
++	else
++		inode_unlock_shared(&inode->v);
++
 +	if (ret)
 +		return ret;
 +
@@ -1789,21 +1697,26 @@ index 000000000..373e744a4
 +	struct bch_fs *c = inode->i_sb->s_fs_info;
 +
 +	/*
-+	 * Blocks smaller than a page are not served. With 512-byte blocks the
-+	 * stored tail of a file written through the data service has been seen
-+	 * to be wrong - zeros or what looks like uninitialised memory, in about
-+	 * two runs of three, never at 4096 (doc/gotchas.md 49) - and it has not
-+	 * been explained. bcachefs formats small devices with 512-byte blocks by
-+	 * default, so this is reachable by formatting a small device and
-+	 * exporting it. Until it is understood, no layout is offered for such a
-+	 * filesystem and clients read and write through the MDS, which is
-+	 * correct; the message says why, once.
++	 * Blocks smaller than a page are not served: no layout is offered, and
++	 * clients read and write through the MDS, which is correct.
++	 *
++	 * The reason was a wrong stored tail at 512-byte blocks - zeros or what
++	 * looked like uninitialised memory (doc/gotchas.md 49). It has since been
++	 * root-caused and fixed, and it was not here: the client built the last
++	 * unit's frame in a slab object smaller than a page and handed it to the
++	 * codec as if it were page aligned, so the frame was made of other kernel
++	 * objects' memory (bc_write_unit_alloc(), fs/nfs/bcachefs_layout.c). With
++	 * the fix, 512-byte blocks were measured correct (0 of 91 files wrong).
++	 * This check is kept until a release decides to lift it, because lifting it
++	 * is a change to what the service is offered for, not to a bug; bcachefs
++	 * formats small devices with 512-byte blocks by default, so that is a
++	 * decision about who gets the service by default. The message says why,
++	 * once.
 +	 */
 +	if (c->opts.block_size < PAGE_SIZE) {
 +		pr_err_once("bcachefs: block size is %u bytes: the encoded-extent data "
-+			    "service is not offered for blocks smaller than %lu (a "
-+			    "wrong stored tail has been seen at 512; see doc/gotchas.md "
-+			    "49). Clients will use the MDS. Reformat with "
++			    "service is not offered for blocks smaller than %lu (see "
++			    "doc/gotchas.md 49). Clients will use the MDS. Reformat with "
 +			    "--block_size=%lu for full service.\n",
 +			    c->opts.block_size, PAGE_SIZE, PAGE_SIZE);
 +		return 0;
@@ -2206,24 +2119,6 @@ index d7a864d1e..6e54d9d6d 100644
  	void *p = unlikely(n >= INT_MAX)
  		? vmalloc_noprof(n)
  		: kvmalloc_noprof(n, flags & ~__GFP_ZERO);
-diff --git a/fs/vfs/buffered.c b/fs/vfs/buffered.c
-index 1c6df67d6..e54067682 100644
---- a/fs/vfs/buffered.c
-+++ b/fs/vfs/buffered.c
-@@ -773,6 +773,13 @@ do_io:
- 	s = bch2_folio(folio);
- 	BUG_ON(!s);
- 
-+	/*
-+	 * The runs below are made of whole blocks only if the sector states
-+	 * change on block boundaries only - see the function.  Before the
-+	 * reservation, which is what covers the sectors this dirties.
-+	 */
-+	bch2_folio_dirty_partial_blocks(c, inode, folio);
-+
- 	/*
- 	 * Things get really hairy with errors during writeback:
- 	 */
 diff --git a/fs/vfs/direct.c b/fs/vfs/direct.c
 index ea0aabc51..f96934da3 100644
 --- a/fs/vfs/direct.c
@@ -2310,101 +2205,6 @@ index a85ff92cc..9d7aeb65b 100644
  static inline unsigned inode_state_read(struct inode *inode)
  {
  	return inode->i_state;
-diff --git a/fs/vfs/pagecache.c b/fs/vfs/pagecache.c
-index 6614682de..12ccec39a 100644
---- a/fs/vfs/pagecache.c
-+++ b/fs/vfs/pagecache.c
-@@ -651,6 +651,76 @@ void bch2_set_folio_undirty(struct bch_fs *c,
- 	bch2_i_sectors_acct(c, inode, NULL, dirty_sectors);
- }
- 
-+/*
-+ * Make every block of @folio that is only partly written wholly so.
-+ *
-+ * Writeback builds its bios from runs of sectors that are at least
-+ * SECTOR_dirty, and bch2_write() takes whole blocks only. Upstream can leave
-+ * that to chance because an extent's keys are whole blocks, so the sector
-+ * states bch2_folio_set() reads from the btree change only on block
-+ * boundaries, and bch2_set_folio_dirty() rounds what it dirties to blocks.
-+ *
-+ * Encoded writes break the first half of that. A key ends where the request's
-+ * data ends, to the sector (bch2_encoded_write_unit(): the rest of the block is
-+ * the file's own bytes, which the peer did not send and may not have right), so
-+ * a block can be allocated for its first sectors and unallocated for the rest -
-+ * at the end of a file, a key ending in i_size's block always. A run that takes
-+ * in the allocated part of such a block starts or ends inside it, and
-+ * bch2_write() refuses it as a misaligned write.
-+ *
-+ * The block has to go out whole, then: its other sectors are the file's too -
-+ * zeros, where there is a hole or the folio was zeroed past i_size - and an
-+ * allocated sector in a dirty folio is rewritten regardless, because the
-+ * folio's dirty bit is all that says the page cache is newer (an overwrite of
-+ * allocated data leaves the sector allocated). So take those sectors on the
-+ * way the dirtying path would have, as dirty, with the same i_sectors
-+ * accounting; the reservation is then made for them with the rest of the folio
-+ * by bch2_get_folio_disk_reservation(), as for any dirty sector.
-+ *
-+ * Skipping the block instead is not an option: __bch2_truncate_folio() zeroes
-+ * the tail of a partial block and relies on the allocated sectors' rewrite to
-+ * get it to disk.
-+ */
-+void bch2_folio_dirty_partial_blocks(struct bch_fs *c,
-+				     struct bch_inode_info *inode,
-+				     struct folio *folio)
-+{
-+	struct bch_folio *s = bch2_folio(folio);
-+	const unsigned bsectors = block_sectors(c);
-+	const unsigned sectors = folio_sectors(folio);
-+	int dirty_sectors = 0;
-+
-+	BUG_ON(!s);
-+	EBUG_ON(sectors % bsectors);
-+
-+	scoped_guard(spinlock, &s->lock)
-+		for (unsigned first = 0; first < sectors; first += bsectors) {
-+			bool written = false, clean = false;
-+			unsigned i;
-+
-+			for (i = first; i < first + bsectors; i++) {
-+				if (s->s[i].state >= SECTOR_dirty)
-+					written = true;
-+				else
-+					clean = true;
-+			}
-+
-+			if (!written || !clean)
-+				continue;
-+
-+			for (i = first; i < first + bsectors; i++) {
-+				if (s->s[i].state >= SECTOR_dirty)
-+					continue;
-+
-+				dirty_sectors += s->s[i].state == SECTOR_unallocated;
-+				bch2_folio_sector_set(folio, s, i,
-+						folio_sector_dirty(s->s[i].state));
-+			}
-+		}
-+
-+	bch2_i_sectors_acct(c, inode, NULL, dirty_sectors);
-+}
-+
- bool bch2_set_folio_dirty(struct bch_fs *c,
- 			  struct bch_inode_info *inode,
- 			  struct folio *folio,
-diff --git a/fs/vfs/pagecache.h b/fs/vfs/pagecache.h
-index fab5a4bf4..2d5350a21 100644
---- a/fs/vfs/pagecache.h
-+++ b/fs/vfs/pagecache.h
-@@ -180,6 +180,9 @@ void bch2_set_folio_undirty(struct bch_fs *c,
- 			    struct bch_inode_info *inode,
- 			    struct folio *folio,
- 			    size_t offset, size_t len);
-+void bch2_folio_dirty_partial_blocks(struct bch_fs *,
-+				     struct bch_inode_info *,
-+				     struct folio *);
- bool bch2_set_folio_dirty(struct bch_fs *,
- 			  struct bch_inode_info *,
- 			  struct folio *,
 diff --git a/include/linux/version.h b/include/linux/version.h
 new file mode 100644
 index 000000000..b68d256fc

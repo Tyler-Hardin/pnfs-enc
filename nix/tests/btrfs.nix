@@ -4,8 +4,9 @@
 # PROFILE picks the link and the disk from nix/tests/profiles.nix; the default,
 # `lan`, is the test bed as it is (doc/development.md).
 #
-# What it builds: the 6.18 LTS kernel (6.18.66) with the encoded-extent layout
-# patch applied and only that layout type compiled in. The other pNFS layout
+# What it builds: the 6.18 LTS kernel (6.18.66; nix/kernel.nix's `btrfsBuiltin`
+# variant) with the encoded-extent layout patch applied and only that layout
+# type compiled in. The other pNFS layout
 # types are off so the client has exactly one to choose from, which is what lets
 # the test say "the client negotiated our layout type" at all. btrfs is built in
 # and registers its zstd codec.
@@ -53,49 +54,16 @@ let
     writeMBps = bed.diskMBps;
   };
 
-  ccache = import ../../dev/ccache.nix { inherit pkgs lib; };
-
-  # 6.18 LTS is the base: it is what the feature is developed and verified
-  # against, and the patch is generated for exactly that release.
-  patchedKernel = pkgs.linuxPackages.kernel.override (ccache.override // {
-    kernelPatches = [
-      {
-        name = "pnfs-bcachefs-layout";
-        patch = ../patches/pnfs-layout-6.18.patch;
-      }
-    ];
-
-    # mkForce: kernel config here is a module system, and common-config.nix
-    # already sets some of these (NFS_FS to a module, for one); a plain
-    # redefinition is a conflict rather than an override.
-    structuredExtraConfig = with lib.kernel; {
-      # Server: nfsd with the bcachefs layout type and nothing else.
-      NFSD = lib.mkForce yes;
-      NFSD_V4 = lib.mkForce yes;
-      NFSD_PNFS = lib.mkForce yes;
-      NFSD_ENCODED_DS = lib.mkForce yes;
-      NFSD_BCACHEFS_LAYOUT = lib.mkForce yes;
-      NFSD_BLOCKLAYOUT = lib.mkForce no;
-      NFSD_SCSILAYOUT = lib.mkForce no;
-      NFSD_FLEXFILELAYOUT = lib.mkForce no;
-
-      # Client: NFSv4 with the bcachefs layout driver. The stock layout
-      # drivers stay as the config has them (PNFS_FILE_LAYOUT and
-      # PNFS_FLEXFILE_LAYOUT are default-y and not overridable): which one a
-      # client uses is decided by what the *server* advertises, and the server
-      # below advertises only ours.
-      NFS_FS = lib.mkForce yes;
-      NFS_V4 = lib.mkForce yes;
-      PNFS_BCACHEFS_LAYOUT = lib.mkForce yes;
-
-      # The exported filesystem. Compressed extents are what the data path
-      # moves, and btrfs has the encoded read/write ioctls already; bcachefs
-      # needs its encoded_extent.c, which is a separate patch.
-      BTRFS_FS = lib.mkForce yes;
-    };
-  });
-
-  linuxPackages = pkgs.linuxPackagesFor patchedKernel;
+  # The kernel is nix/kernel.nix's, not a copy - the layout patch on 6.18 LTS
+  # with only our layout type compiled in, so the client has exactly one to
+  # choose from. The one difference from the shipped kernel is `btrfsBuiltin`:
+  # this control suite builds btrfs in (=y) so its zstd codec is registered at
+  # boot; the shipped kernel and the bcachefs suites keep btrfs a module. That is
+  # the only variant, and it is deliberate: this suite is the control, not the
+  # test of the shipped artifact (that is the bcachefs suite's job, on the
+  # default kernel - see the `kernel-identity` flake check).
+  linuxPackages =
+    ((import ../kernel.nix { inherit pkgs; }).mkKernel { btrfsBuiltin = true; }).linuxPackages;
 
   # A userspace client for the data service (see dsprobe.c); rpcinfo cannot
   # talk to a program that is not registered with rpcbind, and the service

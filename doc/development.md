@@ -83,7 +83,7 @@ TEST=bcachefs.nix dev/run-nixos-test.sh                 # bcachefs
 nix build .#checks.x86_64-linux.emulation -L            # the emulated link/disk, no kernel build
 nix build .#checks.x86_64-linux.bcachefs-module-c -L    # the module, C-only (fast)
 nix build .#checks.x86_64-linux.encoded-limits -L         # quota and ENOSPC at the edges of an encoded write (a boot, not a build)
-nix build .#checks.x86_64-linux.encoded-move -L           # a mover (evacuate) over a key that is not whole blocks
+nix build .#checks.x86_64-linux.encoded-move -L           # every key a data-service write makes is whole blocks, across a battery of write shapes, then a recompression and an evacuation
 nix build .#checks.x86_64-linux.encoded-tls -L            # a TLS mount is not offered the plaintext data service
 PROFILE=gce-local-nvme TEST=bcachefs.nix dev/run-nixos-test.sh
 ```

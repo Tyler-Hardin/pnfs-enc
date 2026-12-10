@@ -31,7 +31,8 @@ account):
   whatever is past `i_size` on every call. This is almost certainly the
   dominant cause of "file came back truncated to a page/unit boundary,
   with no error reported anywhere."
-- **The padding-from-a-not-uptodate-page hazard (gotcha 33).** A sub-sector
+- **The padding-from-a-not-uptodate-page hazard (gotcha 33; gone - the padding no longer
+  exists, gotcha 52).** A sub-sector
   write pads its unit from the request's own cached pages, on the
   assumption that those pages hold the file's bytes. They do, in general,
   only while the folio is uptodate - which an `O_WRONLY` writer's fresh
@@ -98,24 +99,32 @@ actually gets.
 The prioritised list is in [`doc/release-review.md`](doc/release-review.md) (what to do
 before a release, what to simplify after, and the Rust question). What it leaves open:
 
-- **Encoded writes at a 512-byte block size store a wrong tail (gotcha 49).** Mitigated -
-  no layout is offered below page-size blocks, and `encoded-limits` checks that - but not
-  explained. Zero or random-looking bytes in the last sectors of a file, 32 of 54 runs at
-  512 and none of 18 at 4096; possibly uninitialised memory in the file. Worth an afternoon
-  before the mitigation is relied on rather than understood.
+- **Lift the block-size < page-size mitigation?** The wrong tail at 512-byte blocks (gotcha 49)
+  was the client's page-unaligned unit buffer and is fixed; with the mitigation bypassed, 0 of 91
+  files were wrong against 59 of 70 before. What is left is a decision and a test run: remove the
+  `if` in `bch2_encoded_extent_unit_max()`, turn `encoded-limits`' "no layout at 512" arm into
+  "full service at 512", and run both suites on a 512-byte format.
 - **The bcachefs half is pinned to v1.39.7 and moving past it is a Rust port.** Upstream's
   `master` has no C left in `fs/` and no C-only build; every upstream file the fork edits is
   gone. Switch criteria and the cost are in `doc/release-review.md` section 4.
-- **The userspace tools must match the module.** The fork changes reconcile logic the module
-  and the tools share, so `bcachefs fsck` from the stock tools calls the module's reconcile
-  entries incorrect (`extent_io_opts_not_set`) for a file with a sector-granular tail. The
-  flake builds the matching tools (`packages.bcachefs-tools`) and the NixOS module installs
-  them; a deployment that uses its distribution's tools gets the noise, and `fsck -y` would
-  rewrite the entries (harmless: the module then skips them).
-- **The sibling branches are parked on the old bases**: `pool-hot-path` and
-  `promote-on-write` in both checkouts, `nix-emulation-bed` in bcachefs-tools, and the
-  worktrees under `.worktrees/`. They need the same rebase before they are merged, or
-  deleting.
+- **Files written by an earlier build of the fork can hold sector-granular keys.** Since gotcha
+  52 the data service makes whole-block keys only, and the compensations for the old kind are
+  deleted (writeback's partial-block hook, the mover's `unaligned` clauses, reconcile's
+  exemption). A filesystem that already has such a key would hit upstream's `BUG_ON`s in a mover.
+  There is no deployment yet; if one appears, copy those files (rewrite them through ordinary
+  I/O) before the first mover runs. Worth a one-off `fsck` pass that flags them if it comes to it.
+- **The userspace tools.** Reconcile's predicate is shared between the module and the tools; the
+  fork no longer changes it (gotcha 52), so the stock tools agree with the module again. The flake
+  still builds the tools from the patched tree.
+- **The btrfs control backend reads stale bytes after a mid-file overwrite of a larger extent.**
+  Its read descriptor claims the whole old blob. Pre-existing (the old patches fail the same
+  scratch test); it matters only for the control backend, not for bcachefs. The btrfs suite
+  also writes whole units only, so it does not exercise the btrfs tail path (a test is needed).
+- **Parked work was deleted, not lost.** The sibling branches (`pool-hot-path`,
+  `promote-on-write`, `nix-emulation-bed`, `promote-durability0`, `fix-rate-shaping`), the
+  `.worktrees/` checkouts and the older `backup/*` refs were archived as git bundles in
+  `~/.cache/pnfs-archive-2026-12-09/` (`top`, `linux`, `bcachefs-tools`; `git bundle verify`
+  passes) and removed. They were on the 6.18.50 / v1.39.6 bases; restoring one is a rebase.
 
 ### More tests
 

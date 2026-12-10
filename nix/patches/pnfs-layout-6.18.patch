@@ -91,10 +91,10 @@ index 062ebd9c2..dcf768d72 100644
  struct compressed_bio {
 diff --git a/fs/btrfs/encoded_extent.c b/fs/btrfs/encoded_extent.c
 new file mode 100644
-index 000000000..0d4cec96b
+index 000000000..4563eedd5
 --- /dev/null
 +++ b/fs/btrfs/encoded_extent.c
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,411 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Encoded extent I/O for btrfs, as an encoded_extent_ops backend.
@@ -279,10 +279,12 @@ index 000000000..0d4cec96b
 + * the disk, which is what the sync that follows settles: see
 + * encoded_extent_sync().
 + *
-+ * btrfs's own encoded write takes the frame and the offset inside its plaintext;
-+ * it has no use for the unit's request range, because that is what the frame's
-+ * own geometry already says for a filesystem whose extents are described the
-+ * same way. The parameters are the interface's, not this backend's.
++ * The call has the shape encoded_extent_write_shape_valid() states: the frame
++ * starts where the request does and is the request rounded up to a sector, so
++ * btrfs's encoded write takes it as it is - @len is the request's length (an
++ * unaligned end is allowed only at or past i_size, which is exactly what the
++ * ioctl checks, and sets i_size to that end), @unencoded_len the frame's, and
++ * the file's bytes start at the frame's start.
 + */
 +static int btrfs_encoded_extent_write(struct file *file, u64 req_offset,
 +				      u64 req_len,
@@ -291,30 +293,31 @@ index 000000000..0d4cec96b
 +				      enum encoded_extent_stable how,
 +				      enum encoded_extent_stable *committed)
 +{
-+	u64 unencoded_offset;
++	struct btrfs_inode *inode = BTRFS_I(file_inode(file));
++	u32 sectorsize = inode->root->fs_info->sectorsize;
 +	struct btrfs_ioctl_encoded_io_args args;
 +	struct kvec kvec = { .iov_base = (void *) src, .iov_len = len };
 +	struct iov_iter iter;
 +	int ret;
 +
-+	if (!encoded_extent_range_valid(req_offset, req_len, desc))
++	if (!encoded_extent_write_shape_valid(req_offset, req_len, sectorsize, desc))
++		return -ENODATA;
++	/* The ioctl refuses a payload that saved nothing with -EINVAL; for us
++	 * that is a range not served encoded. */
++	if (len >= desc->unit_len)
++		return -ENODATA;
++	/* Likewise a tail with data after it: the ioctl would say -EINVAL. */
++	if (!encoded_extent_write_tail_ok(req_offset, req_len, sectorsize,
++					  i_size_read(&inode->vfs_inode)))
 +		return -ENODATA;
 +	if (len > BTRFS_MAX_COMPRESSED)
 +		return -E2BIG;
 +
-+	/*
-+	 * Where the request ends is btrfs's business, not this call's: its
-+	 * encoded write takes the blob and the offset inside it, and works the
-+	 * file range out from the blob's own length.
-+	 */
-+	encoded_extent_unit_geometry(req_offset, req_len, desc,
-+				     &unencoded_offset, NULL);
-+
 +	args = (struct btrfs_ioctl_encoded_io_args) {
-+		.offset			= desc->unit_offset,
-+		.len			= desc->unit_len,
++		.offset			= req_offset,
++		.len			= req_len,
 +		.unencoded_len		= desc->unit_len,
-+		.unencoded_offset	= unencoded_offset,
++		.unencoded_offset	= 0,
 +		.compression		= desc->compression,
 +		.encryption		= BTRFS_ENCODED_IO_ENCRYPTION_NONE,
 +	};
@@ -1245,10 +1248,10 @@ index 9fb2f2cac..f58d3f05b 100644
 +nfsv4-$(CONFIG_PNFS_BCACHEFS_LAYOUT) += bcachefs_ds.o
 diff --git a/fs/nfs/bcachefs_ds.c b/fs/nfs/bcachefs_ds.c
 new file mode 100644
-index 000000000..c8fb657ce
+index 000000000..e8ddbce57
 --- /dev/null
 +++ b/fs/nfs/bcachefs_ds.c
-@@ -0,0 +1,797 @@
+@@ -0,0 +1,808 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * The client side of the encoded-extent data service.
@@ -1808,6 +1811,17 @@ index 000000000..c8fb657ce
 +	unsigned int i, n = DIV_ROUND_UP(size, PAGE_SIZE);
 +	struct page **pages;
 +
++	/*
++	 * Enforced, not assumed: a buffer that does not start on a page boundary
++	 * (a slab object - any kmalloc() below a page) would be read from, or
++	 * received into, at the start of the page it happens to sit in, which is
++	 * somebody else's memory. That is what stored kernel memory as a file's
++	 * last bytes at 512-byte blocks (doc/gotchas.md 49, 52): a 1 KiB unit
++	 * frame was a slab object.
++	 */
++	if (WARN_ON_ONCE(!PAGE_ALIGNED(buf)))
++		return NULL;
++
 +	pages = kvmalloc_array(n, sizeof(*pages), GFP_NOFS);
 +	if (!pages)
 +		return NULL;
@@ -2293,10 +2307,10 @@ index 000000000..194a54559
 +#endif /* _NFS_BCACHEFS_DS_H */
 diff --git a/fs/nfs/bcachefs_layout.c b/fs/nfs/bcachefs_layout.c
 new file mode 100644
-index 000000000..c93090939
+index 000000000..e97a6dd0a
 --- /dev/null
 +++ b/fs/nfs/bcachefs_layout.c
-@@ -0,0 +1,2487 @@
+@@ -0,0 +1,2222 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * pNFS layout driver for bcachefs encoded extents: the client side.
@@ -2339,6 +2353,7 @@ index 000000000..c93090939
 +#include <linux/cpumask.h>
 +#include <linux/debugfs.h>
 +#include <linux/jiffies.h>
++#include <linux/log2.h>
 +#include <linux/moduleparam.h>
 +#include <linux/workqueue.h>
 +#include <linux/nfs_fs.h>
@@ -2447,15 +2462,11 @@ index 000000000..c93090939
 +static atomic_t bc_stat_write_declined = ATOMIC_INIT(0);
 +static atomic_t bc_stat_write_declined_align = ATOMIC_INIT(0);
 +static atomic_t bc_stat_write_declined_nomem = ATOMIC_INIT(0);
-+/* Requests whose pages are not this file's page cache, so the bytes a unit has
-+ * to be padded with could not be read from them: a direct write, mostly. */
-+static atomic_t bc_stat_write_declined_notcache = ATOMIC_INIT(0);
-+/*
-+ * Requests whose pages *are* this file's page cache, but the specific page a
-+ * unit would pad from is not yet uptodate: the bytes the driver would read
-+ * back are not the file's. See bc_write_padding_is_uptodate().
-+ */
-+static atomic_t bc_stat_write_declined_notuptodate = ATOMIC_INIT(0);
++/* Requests that did not start on a block, and requests that ended inside a
++ * block short of the end of the file: neither can be a key (the key is the
++ * frame, and a frame is whole blocks - encoded_extent_write_shape_valid()). */
++static atomic_t bc_stat_write_declined_start = ATOMIC_INIT(0);
++static atomic_t bc_stat_write_declined_midfile = ATOMIC_INIT(0);
 +/* Frames the client built that its own codec would not accept. Should be zero;
 + * if it is not, the encoder is producing something only this driver would
 + * ever have stored. */
@@ -3760,6 +3771,19 @@ index 000000000..c93090939
 +	if (!u)
 +		return NULL;
 +
++	/*
++	 * A whole number of pages, so that the buffer starts on a page boundary
++	 * and the codec - which addresses it by page, from offset 0 of the first
++	 * - reads these bytes and not the rest of whatever page a smaller
++	 * allocation sits in. kmalloc() below a page is a slab object, not page
++	 * aligned; at 4096-byte blocks no unit is smaller than a page and this
++	 * never mattered, at 512-byte blocks the last unit of a request is, and
++	 * the frame it stored was built from other kernel objects' memory
++	 * (doc/gotchas.md 49, 52). A power-of-two kmalloc() of a page or more is
++	 * naturally aligned, and bc_ds_buffer_pages() refuses anything that is
++	 * not.
++	 */
++	size = PAGE_ALIGN(size);
 +	u->size = size;
 +	/*
 +	 * kvzalloc, not alloc_pages_exact: the unit is as large as the service
@@ -3968,8 +3992,7 @@ index 000000000..c93090939
 +	struct encoded_extent_write_desc desc;
 +	struct bc_ds_payload payload;
 +	struct bc_write_unit *u, *pad;
-+	size_t done, complen, unit_len, front, span;
-+	u64 unit_off, unencoded_offset;
++	size_t done, complen, unit_len, cap;
 +	int ret;
 +
 +	if (!io->left) {
@@ -3978,72 +4001,31 @@ index 000000000..c93090939
 +	}
 +
 +	/*
-+	 * The unit is capped so that what the unit becomes - the request's
-+	 * bytes plus the front padding, rounded up to the granularity - still
-+	 * fits the maximum the peer advertised. Chunking to exactly the
-+	 * maximum and then rounding up made the first unit of an unaligned
-+	 * request larger than the maximum, and the backend refused it as too
-+	 * big to describe, sending a request that fit to the MDS.
++	 * The key is the frame (encoded_extent_write_shape_valid()): a unit starts
++	 * on a block, because bc_write_pagelist() declined every request that
++	 * does not, and is the request's next bytes rounded up to a block. Only the
++	 * last unit of a request can be shorter than a block multiple, and only
++	 * when the request ends at or past the end of the file - the units before
++	 * it are cut at the unit ceiling rounded down to a block, so every unit
++	 * after the first starts on a block too.
 +	 */
 +	done = io->hdr->args.count - io->left;
-+
-+	/*
-+	 * The unit is aligned at both ends to a sector, and the first unit of a
-+	 * request begins on the filesystem's block.
-+	 *
-+	 * It has to begin on the block because the payload is padded to one and
-+	 * the backend refuses a payload that saved nothing, so a unit smaller
-+	 * than a block can never be encoded at all. A request whose first byte
-+	 * is not on a block boundary is therefore padded at the front with a
-+	 * block's worth of what precedes it - and those bytes are not, in
-+	 * general, the file's on this write: from the block boundary up to the
-+	 * request's own sector is clean page cache that this write has no reason
-+	 * to have populated, and padding a unit with it wrote whatever the cache
-+	 * happened to hold over data the file already had.
-+	 *
-+	 * So the padding is not read back. The key begins at the sector the
-+	 * request starts in - which is what the backend works out from the
-+	 * request range and the frame's start - and everything from the block
-+	 * boundary to it is dead: the extent's position accounts for the
-+	 * offset, and nothing ever reads the rest. That is what lets the
-+	 * padding be arbitrary.
-+	 *
-+	 * The padding that survives is at most 511 bytes, inside the request's
-+	 * own first sector, and those bytes are the file's because the request's
-+	 * first page is the file's page cache page for them - which is exactly
-+	 * what bc_write_pagelist() checks before letting a request get here.
-+	 * Past the end of the file there is nothing to read back and a gap is
-+	 * owed zeros, so only that part is zeroed.
-+	 *
-+	 * The cap leaves room for the front padding, so that rounding the span
-+	 * up to the block cannot carry the unit past unit_max.
-+	 */
-+	{
-+		size_t cap = io->bl->unit_max;
-+
-+		if (io->bl->unit_align)
-+			cap &= ~((size_t)io->bl->unit_align - 1);
-+		if (!done)
-+			cap -= min_t(size_t, cap, io->hdr->args.pgbase);
-+		io->unit = min_t(size_t, io->left, cap);
-+	}
++	cap = io->bl->unit_max;
++	if (io->bl->unit_align)
++		cap &= ~((size_t)io->bl->unit_align - 1);
++	io->unit = min_t(size_t, io->left, cap);
 +
 +	/*
 +	 * A zero-length unit would never consume io->left and the run would
 +	 * spin; bc_write_pagelist() rejects the geometries that could produce
 +	 * one, so this is a guard rather than a case.
 +	 */
-+	if (!io->unit) {
++	if (!io->unit || WARN_ON_ONCE(io->offset & (io->bl->unit_align - 1))) {
 +		bc_write_finish(io, -EIO);
 +		return;
 +	}
 +
-+	front		= done ? 0 : io->hdr->args.pgbase;
-+	span		= front + io->unit;
-+	unit_off	= io->offset - front;
-+	unit_len	= round_up(span, io->bl->unit_align);
-+	/* The live run's start inside the frame: the request's first sector. */
-+	unencoded_offset = front & ~(u64)(ENCODED_EXTENT_SECTOR_SIZE - 1);
++	unit_len = round_up(io->unit, io->bl->unit_align);
 +
 +	u = bc_write_unit_alloc(io->bl->unit_max);
 +	if (!u) {
@@ -4052,30 +4034,19 @@ index 000000000..c93090939
 +	}
 +
 +	/*
-+	 * The descriptor is the frame; the request range it is for travels
-+	 * beside it as its own arguments, and the service derives the rest of
-+	 * the geometry from the two together. Where the file's own data begins
-+	 * inside the frame is not sent, because it is not a separate fact: a
-+	 * frame begins on a block and the request begins @front into it, so the
-+	 * live run starts at the request's sector - which is exactly what the
-+	 * backend computes.
-+	 *
-+	 * Only the tail of that front padding can be the file's: a write to
-+	 * part of a sector has the rest of that sector in its page, but the
-+	 * bytes between the block boundary and the request's sector belong to a
-+	 * page cache this write never touched, and are dead either way.
++	 * The descriptor is the frame and it starts where the request does; the
++	 * request range travels beside it as its own arguments and the service
++	 * checks the two against each other.
 +	 */
 +	memset(&desc, 0, sizeof(desc));
-+	desc.unit_offset = unit_off;
++	desc.unit_offset = io->offset;
 +	desc.unit_len = unit_len;
 +
-+	/*
-+	 * An aligned unit needs nothing copied: it is already the page cache's
-+	 * bytes, in order, at the length asked for. Anything else is assembled,
-+	 * which is only ever the last unit of a request and at most one unit's
-+	 * worth of copying.
-+	 */
-+	if (!front && unit_len == io->unit) {
++	if (unit_len == io->unit) {
++		/*
++		 * Whole blocks need nothing copied: the request's pages are the
++		 * file's bytes, in order, at the length asked for.
++		 */
 +		pad = NULL;
 +		src = (struct encoded_extent_pages) {
 +			.pages		= io->hdr->args.pages,
@@ -4085,28 +4056,16 @@ index 000000000..c93090939
 +		};
 +	} else {
 +		/*
-+		 * The frame has to be the whole unit: that is what the codec is
-+		 * given and what the filesystem stores, whichever backend it is.
-+		 * What the request does not carry has to come from the file, and
-+		 * the request's own pages are where the file's bytes are - they
-+		 * are its page cache, which bc_write_pagelist() checked before
-+		 * letting the request get here.
-+		 *
-+		 * Both edges are under a sector. Ahead of the request only the
-+		 * run from its first sector can be the file's: the bytes from the
-+		 * block boundary to that sector belong to a page cache this write
-+		 * never touched, and the key does not name them either. Behind it,
-+		 * the whole rest of the frame is filled: bcachefs stops its key at
-+		 * the request's last sector and never reads past it, but a backend
-+		 * that names the whole frame - btrfs does - does read it, so the
-+		 * bytes have to be the file's there too.
-+		 *
-+		 * Past the end of the file there is nothing to read and a gap is
-+		 * owed zeros, so those bytes are zeroed rather than taken from
-+		 * whatever the page happened to hold beyond i_size.
++		 * The last unit of a request that ends inside a block, at or past
++		 * the end of the file. The frame is the whole block: the request's
++		 * bytes and then ZEROS - what the file holds past its own end, and
++		 * the only thing this side may put there, because it has nothing
++		 * else (the pages behind the request are the page cache's, not
++		 * the file's, and nothing here reads them). The buffer is
++		 * allocated zeroed, and the zeroing is relied on, not incidental:
++		 * the service stores this frame as the file's last block and cannot
++		 * check what is in it.
 +		 */
-+		u64 eof = i_size_read(io->hdr->inode);
-+
 +		pad = bc_write_unit_alloc(unit_len);
 +		if (!pad) {
 +			bc_write_unit_free(u);
@@ -4114,44 +4073,16 @@ index 000000000..c93090939
 +			return;
 +		}
 +
-+		if (front > unencoded_offset) {
-+			size_t n = front - unencoded_offset;
-+			u64 start = unit_off + unencoded_offset;
-+			size_t keep = eof > start ?
-+				min_t(u64, n, eof - start) : 0;
-+
-+			if (keep)
-+				memcpy_from_page(pad->buf + unencoded_offset,
-+						 io->hdr->args.pages[0],
-+						 unencoded_offset, keep);
-+		}
-+
 +		/*
-+		 * The request's own bytes. A short copy here means the request's
-+		 * page array does not cover the range it described, which is a
-+		 * bug above this driver - and not one to store as zeros.
++		 * A short copy here means the request's page array does not cover
++		 * the range it described, which is a bug above this driver - and
++		 * not one to store as zeros.
 +		 */
-+		if (bc_copy_from_pages(io->hdr, done, pad->buf + front,
-+				       io->unit)) {
++		if (bc_copy_from_pages(io->hdr, done, pad->buf, io->unit)) {
 +			bc_write_unit_free(u);
 +			bc_write_unit_free(pad);
 +			bc_write_finish(io, -EIO);
 +			return;
-+		}
-+
-+		if (unit_len > span) {
-+			u64 start = unit_off + span;
-+			size_t keep = eof > start ?
-+				min_t(u64, unit_len - span, eof - start) : 0;
-+
-+			if (keep &&
-+			    bc_copy_from_pages(io->hdr, done + io->unit,
-+					       pad->buf + span, keep)) {
-+				bc_write_unit_free(u);
-+				bc_write_unit_free(pad);
-+				bc_write_finish(io, -EIO);
-+				return;
-+			}
 +		}
 +
 +		src = (struct encoded_extent_pages) {
@@ -4208,13 +4139,6 @@ index 000000000..c93090939
 +	};
 +
 +	/* On failure the call has already run ->release, as its contract says. */
-+	/*
-+	 * The unit's own range, and the frame separately in the descriptor: the
-+	 * service checks the two against each other, which is the only place
-+	 * that can catch a unit whose key ends up naming bytes this request
-+	 * never sent. io->offset is where this unit's bytes start in the
-+	 * request, and the frame begins @front before that.
-+	 */
 +	ret = bc_ds_write_async(io->blh, io->bl, io->hdr->cred,
 +				io->offset, io->unit,
 +				&payload, &desc, io->bl->write_codec,
@@ -4237,161 +4161,25 @@ index 000000000..c93090939
 +}
 +
 +/*
-+ * Whether the request's pages are this file's page cache.
++ * The encoded write. The key the service stores is the frame, so a request is
++ * served only if it can be one (encoded_extent_write_shape_valid()):
 + *
-+ * bc_write_step() has to put the file's own bytes in the parts of a unit the
-+ * request does not cover, and it reads them out of the request's pages. That is
-+ * only the file's bytes while those pages are the file's cache: a direct write
-+ * contributes the caller's pages instead, and a page the cache has dropped is
-+ * not the request's page at all.
++ *   - it starts on a block boundary;
++ *   - it ends on a block boundary, or at or past the end of the file as this
++ *     client sees it, in which case the last block of the frame is zero-filled
++ *     past the request's end (bc_write_step()).
 + *
-+ * The page is looked at through its folio because the request's first page is
-+ * the page *containing* its first byte, which is a tail page when the file is
-+ * cached in large folios - and a tail page's ->mapping is NULL.
-+ */
-+static bool bc_request_is_pagecache(const struct nfs_pgio_header *hdr)
-+{
-+	struct page *page = hdr->args.pages[0];
-+
-+	return page && page_folio(page)->mapping == hdr->inode->i_mapping;
-+}
-+
-+/*
-+ * Whether a byte range of the request's own pages is one bc_write_step() may
-+ * read back as "the file's bytes" when padding a unit.
++ * Everything else is handed back to the MDS, whose own read-modify-write goes
++ * through the server's page cache and is always correct. That costs the
++ * recompression the path exists to avoid, for the writes that are not whole
++ * blocks - a sub-block write in the middle of a file - and it removes every
++ * place this driver used to have to guess at the file's own bytes around a
++ * request (the front and back padding, and the page-cache uptodate checks that
++ * guarded them: doc/gotchas.md 33).
 + *
-+ * NFS does not read-modify-write a partial page unless the file is open for
-+ * reading too (nfs_want_read_modify_write()): an O_WRONLY writer's folio that
-+ * is not already cached is left not uptodate outside the bytes it actually
-+ * wrote, and nfs_write_end() only zeroes what lies *past* the write within
-+ * that folio - never what lies before it. So a folio in the mapping is not
-+ * enough; bc_write_step()'s "the request's first page is the file's page
-+ * cache page for them" is only true where the folio says it has real data.
-+ *
-+ * Checked without the folio lock: a racing writeback cannot clear uptodate,
-+ * only dirty, so a true answer here does not need to be re-checked once the
-+ * work item actually reads the bytes. A racing write to the *same* bytes is
-+ * already excluded by the request's own page lock (PG_private_2/lock_page()
-+ * in the generic pgio path) for as long as this request exists.
-+ */
-+static bool bc_write_padding_is_uptodate(struct page *page)
-+{
-+	return page && folio_test_uptodate(page_folio(page));
-+}
-+
-+/*
-+ * Whether this request's own pages can honestly supply every file byte
-+ * bc_write_step() would pad a unit with.
-+ *
-+ * Only two pages are ever read from for padding, and only when the
-+ * corresponding padding is non-empty and inside i_size (bc_write_step() zeroes
-+ * anything past i_size rather than reading it, which is always safe):
-+ *
-+ *   - the front pad, pages[0] at [unencoded_offset, pgbase) - only for the
-+ *     first unit, i.e. only when @pgbase itself is not sector-aligned;
-+ *   - the tail pad, at [done + unit, unit_len - front) of the *last* unit -
-+ *     the gap between where the request's own bytes end and the frame's
-+ *     block boundary, which bc_write_step() fills from real file bytes
-+ *     whenever i_size reaches that far (its own comment: "a backend that
-+ *     names the whole frame - btrfs does - does read it, so the bytes have
-+ *     to be the file's there too" - bcachefs's own key stops sooner, at the
-+ *     request's last sector, but this driver serves both backends through
-+ *     one code path and fills the whole gap regardless of which backend
-+ *     will actually read it back). Only the *last* unit of a request can
-+ *     have this gap - bc_write_pagelist() requires every interior unit to be
-+ *     exactly unit_align-sized - so it is always the request's own last
-+ *     page.
-+ *
-+ * This runs once, before any unit is sent, rather than being threaded through
-+ * bc_write_step()'s per-unit walk: both pages are knowable from the request
-+ * alone, and declining a request that will need an un-cached byte is exactly
-+ * as correct before the first unit is sent as it is encountered unit by unit -
-+ * simpler to reason about, and it costs nothing on the common, already-cached
-+ * path this exists to leave alone.
-+ */
-+static bool bc_write_padding_uptodate(const struct nfs_pgio_header *hdr,
-+				      const struct bc_layout *bl)
-+{
-+	u64 align = bl->unit_align;
-+	u64 pgbase = hdr->args.pgbase;
-+	u64 count = hdr->args.count;
-+	u64 offset = hdr->args.offset;
-+	u64 eof = i_size_read(hdr->inode);
-+	u64 unencoded_offset = pgbase & ~(u64)(ENCODED_EXTENT_SECTOR_SIZE - 1);
-+	u64 span, gap;
-+
-+	/* Front pad: pages[0], [unencoded_offset, pgbase). */
-+	if (pgbase > unencoded_offset) {
-+		u64 start = offset - (pgbase - unencoded_offset);
-+
-+		if (eof > start &&
-+		    !bc_write_padding_is_uptodate(hdr->args.pages[0]))
-+			return false;
-+	}
-+
-+	/*
-+	 * Tail pad: bc_write_step()'s own trigger is "unit_len > span" where
-+	 * @span is the last unit's front-plus-own-bytes and @unit_len is @span
-+	 * rounded up to @align - a block, not a sector, which is why checking
-+	 * @count's own sector alignment alone is not enough: @span can be
-+	 * sector-aligned and still short of the block boundary bc_write_step()
-+	 * pads out to. @span for the *request as a whole* is (pgbase + count):
-+	 * on a single-unit request that *is* the last unit's span directly:
-+	 * front = pgbase, span = front + count. On a multi-unit request the
-+	 * last unit's own front is 0 (only the first unit carries @pgbase), so
-+	 * its span is just its own share of @count - but that share is a
-+	 * whole number of @align past (pgbase + count) only when @align
-+	 * divides the per-unit size every interior unit uses, which
-+	 * bc_write_step()'s own cap (rounded down to @align) guarantees: the
-+	 * last unit's span and (pgbase + count) agree modulo @align either
-+	 * way, so working from the request's own totals is exact without
-+	 * replaying the per-unit walk.
-+	 */
-+	span = pgbase + count;
-+	gap = align && (span & (align - 1)) ? align - (span & (align - 1)) : 0;
-+	if (gap) {
-+		u64 end = offset + count;
-+
-+		if (eof > end) {
-+			/*
-+			 * The gap starts at the request's own end and is
-+			 * shorter than @align <= PAGE_SIZE (the layout
-+			 * driver's own gate refuses a layout otherwise), and
-+			 * @align divides PAGE_SIZE (block_size is
-+			 * OPT_MUST_BE_POW_2 and capped well under PAGE_SIZE),
-+			 * so it cannot cross a second page boundary: one page
-+			 * is always enough to check.
-+			 *
-+			 * nfs_generic_pgio() sizes page_array to
-+			 * ceil((pgbase + wb_bytes) / PAGE_SIZE)
-+			 * (nfs_page_array_len()) for the *whole* mirror's
-+			 * write-back size, which bc_pg_init_write() passes as
-+			 * i_size - offset when the file is shorter than the
-+			 * request - so @idx can land one past the pages a
-+			 * *short* request actually populated. That is exactly
-+			 * the "past i_size" case this function already treats
-+			 * as owed zeros rather than real bytes (the @eof > end
-+			 * check above), so it is never reached with an
-+			 * out-of-range index for a page this check needed to
-+			 * read; the array-bounds comparison is a backstop, not
-+			 * the thing doing the real work.
-+			 */
-+			unsigned int idx = span >> PAGE_SHIFT;
-+
-+			if (idx >= hdr->page_array.npages ||
-+			    !bc_write_padding_is_uptodate(hdr->args.pages[idx]))
-+				return false;
-+		}
-+	}
-+
-+	return true;
-+}
-+
-+/*
-+ * The encoded write: whole, aligned units only, compressed here, stored by the
-+ * data service. Anything else - an unaligned or partial request, a unit the
-+ * service will not take - is handed back to the MDS, so ordinary NFS writes are
-+ * what happens whenever this cannot.
++ * The end-of-file test is this client's belief and the service re-checks it
++ * under its own exclusion against the filesystem's size: a client whose i_size
++ * is stale low is refused (-ENODATA) and the range goes to the MDS.
 + */
 +static enum pnfs_try_status
 +bc_write_pagelist(struct nfs_pgio_header *hdr, int sync)
@@ -4442,70 +4230,31 @@ index 000000000..c93090939
 +		return PNFS_NOT_ATTEMPTED;
 +	}
 +
-+	/*
-+	 * A request that fits in one unit is always servable: the unit can be
-+	 * aligned at both ends around it, padding the first with at most a
-+	 * sector's worth of the file's own bytes and the last out to a sector
-+	 * boundary. Only a request too big for one unit has to start on a
-+	 * sector boundary, because its later units are addressed as the
-+	 * request's offset plus a whole number of units and only the first
-+	 * unit's front is padded.
-+	 */
-+	if (!bl->unit_align || bl->unit_align > PAGE_SIZE || !bl->unit_max ||
-+	    bl->write_codec >= bl->nr_codecs ||
-+	    (hdr->args.count > bl->unit_max &&
-+	     (hdr->args.offset % bl->unit_align ||
-+	      hdr->args.pgbase % bl->unit_align))) {
++	if (!bl->unit_align || bl->unit_align > PAGE_SIZE ||
++	    !is_power_of_2(bl->unit_align) || !bl->unit_max ||
++	    bl->write_codec >= bl->nr_codecs) {
 +		atomic_inc(&bc_stat_write_declined);
 +		atomic_inc(&bc_stat_write_declined_align);
 +		return PNFS_NOT_ATTEMPTED;
 +	}
 +
-+	/*
-+	 * Assembling a unit is a read-modify-write whose read is the file's own
-+	 * bytes around the request, and for a buffered writeback that read is
-+	 * the client's page cache - which is where the file's bytes are, and
-+	 * the reason doing this on the client rather than the server is the
-+	 * point of the whole path. The read half is only the file's bytes while
-+	 * the request's pages *are* that cache: a direct write contributes the
-+	 * caller's pages instead, where the bytes outside the iovec are
-+	 * somebody else's memory, and a page the cache has dropped is not the
-+	 * request's page at all.
-+	 *
-+	 * A request that needs no reading is served either way, because its
-+	 * units are entirely its own bytes. So only the assembling case is
-+	 * gated, and the gate is on the pages rather than on the mount's I/O
-+	 * mode because those pages are the property that actually matters.
-+	 *
-+	 * Declining here is not a workaround: the MDS's own write path is the
-+	 * same read-modify-write with the server's page cache and the btree as
-+	 * its source, so the range is written correctly - it just costs the
-+	 * server the recompression this path exists to avoid. An unaligned
-+	 * direct write could instead do its read from the service and keep the
-+	 * offload; that is a feature, not a bug fix, and it wants its own test.
-+	 */
-+	if ((hdr->args.pgbase || hdr->args.count % bl->unit_align) &&
-+	    !bc_request_is_pagecache(hdr)) {
++	/* A frame starts where its request does, and that is a block. */
++	if (hdr->args.offset & (bl->unit_align - 1)) {
 +		atomic_inc(&bc_stat_write_declined);
-+		atomic_inc(&bc_stat_write_declined_notcache);
++		atomic_inc(&bc_stat_write_declined_start);
 +		return PNFS_NOT_ATTEMPTED;
 +	}
 +
 +	/*
-+	 * Being the file's page cache is necessary but not sufficient: a page
-+	 * can be in the mapping and still hold no real data outside what this
-+	 * write itself puts there, if nothing has ever read it in. Padding from
-+	 * such a page would store whatever memory it happened to contain as the
-+	 * file's own bytes - see bc_write_padding_uptodate(). Declining here,
-+	 * before any unit is sent, hands the whole request to the MDS, whose
-+	 * own read-modify-write goes through the server's page cache and btree
-+	 * instead and is always correct; it just forgoes the offload for this
-+	 * request, the same trade bc_request_is_pagecache() already makes.
++	 * A request that ends inside a block has the rest of the block to
++	 * account for, and the frame carries zeros there: that is the file's own
++	 * contents only at or past the end of the file.
 +	 */
-+	if ((hdr->args.pgbase || hdr->args.count % bl->unit_align) &&
-+	    !bc_write_padding_uptodate(hdr, bl)) {
++	if (!encoded_extent_write_tail_ok(hdr->args.offset, hdr->args.count,
++					  bl->unit_align,
++					  i_size_read(hdr->inode))) {
 +		atomic_inc(&bc_stat_write_declined);
-+		atomic_inc(&bc_stat_write_declined_notuptodate);
++		atomic_inc(&bc_stat_write_declined_midfile);
 +		return PNFS_NOT_ATTEMPTED;
 +	}
 +
@@ -4658,12 +4407,12 @@ index 000000000..c93090939
 +					&bc_stat_write_declined);
 +		debugfs_create_atomic_t("write_declined_nomem", 0444, bc_debugfs_dir,
 +				&bc_stat_write_declined_nomem);
-+		debugfs_create_atomic_t("write_declined_notcache", 0444,
++		debugfs_create_atomic_t("write_declined_start", 0444,
 +					bc_debugfs_dir,
-+					&bc_stat_write_declined_notcache);
-+		debugfs_create_atomic_t("write_declined_notuptodate", 0444,
++					&bc_stat_write_declined_start);
++		debugfs_create_atomic_t("write_declined_midfile", 0444,
 +					bc_debugfs_dir,
-+					&bc_stat_write_declined_notuptodate);
++					&bc_stat_write_declined_midfile);
 +		debugfs_create_atomic_t("write_bad_frame", 0444, bc_debugfs_dir,
 +					&bc_stat_write_bad_frame);
 +	debugfs_create_atomic_t("write_declined_align", 0444, bc_debugfs_dir,
@@ -6664,10 +6413,10 @@ index db9af7804..c0d82a534 100644
  }
 diff --git a/include/linux/encoded_extent.h b/include/linux/encoded_extent.h
 new file mode 100644
-index 000000000..1b477faa4
+index 000000000..262d70f3e
 --- /dev/null
 +++ b/include/linux/encoded_extent.h
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,547 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_ENCODED_EXTENT_H
 +#define _LINUX_ENCODED_EXTENT_H
@@ -6696,9 +6445,11 @@ index 000000000..1b477faa4
 + *   - @compression is the backend's own codec numbering, so a client can
 + *     decode with the matching codec - the counter half of the offload;
 + *   - @unit_offset and @unit_len are the plaintext range the encoded unit
-+ *     covers. The requested range may start inside it, which is how page- or
-+ *     block-padded encodings are described, and @unencoded_offset says where
-+ *     the requested range starts within the unit's plaintext;
++ *     covers. On a read that is the live range of a key, which may be only part
++ *     of the frame (a later write trims a key and cannot change its frame), and
++ *     @plain_offset says where that range starts within the frame's plaintext.
++ *     On a write the key is the whole frame - see
++ *     encoded_extent_write_shape_valid();
 + *   - @encrypted: encoded I/O deliberately does not touch encryption. An
 + *     encrypted extent is refused (-ENODATA) and the caller falls back, so no
 + *     key handling is duplicated here.
@@ -6736,12 +6487,11 @@ index 000000000..1b477faa4
 +};
 +
 +/*
-+ * The granule an encoded extent's offsets and lengths are described in.
-+ *
-+ * A filesystem stores a compressed frame as a run of sectors: the offset of
-+ * the live range inside the frame and the length of the live range are both
-+ * counts of these, which is why a request that does not fill a whole one has
-+ * its frame padded and its key rounded.
++ * The sector: the unit a block device and a bcachefs key's lengths are counted
++ * in. It is *not* the granule of an encoded write - that is the block (see
++ * encoded_extent_write_shape_valid()) - and nothing about a write's geometry is
++ * in sectors. It survives where a read really does address a device: the
++ * bcachefs backend's raw read of a unit, which starts on a sector.
 + */
 +#define ENCODED_EXTENT_SECTOR_SIZE	512
 +
@@ -6782,13 +6532,10 @@ index 000000000..1b477faa4
 + * What a caller is asking a backend to store, from ->write(): the frame a peer
 + * produced, as the peer compressed it.
 + *
-+ * The unit's *own* range is deliberately not in here. It travels beside this
-+ * as ->write()'s own req_offset/req_len arguments, because it is the one fact
-+ * about the write that this structure cannot be worked out from, and a copy of
-+ * a fact is a second chance to disagree about it. A backend derives the
-+ * request's first sector and the key's end from the two together - see
-+ * encoded_extent_unit_geometry() - so there is one computation of the geometry
-+ * rather than two that have to be kept in step.
++ * The unit's own range travels beside this as ->write()'s req_offset/req_len
++ * arguments, because the request's length is the one fact about the write that
++ * this structure cannot be worked out from (the frame is padded to a block, the
++ * request is not) and a copy of a fact is a second chance to disagree about it.
 + */
 +struct encoded_extent_write_desc {
 +	u64	unit_offset;		/* where the frame's plaintext begins */
@@ -6797,47 +6544,65 @@ index 000000000..1b477faa4
 +};
 +
 +/*
-+ * Whether a request range is inside the frame a write descriptor describes.
++ * THE RULE for a write: the key is the frame.
 + *
-+ * The ordering is load-bearing: the first two conditions are what make the
-+ * third's subtractions safe, so this cannot be reordered or split without an
-+ * underflow to think about.
++ * A filesystem's extent keys are whole blocks (upstream bcachefs and btrfs never
++ * make any other kind, and a great deal of code - writeback, the movers, the
++ * recompression logic - relies on it), so a unit a peer writes is stored as one
++ * key that covers exactly the frame, and the frame is exactly the request
++ * rounded up to a block:
++ *
++ *   - the request starts on a block boundary, and the frame starts where the
++ *     request does (@req_offset == @desc->unit_offset): there is no dead run in
++ *     front of the file's bytes, and nothing before the request is the peer's
++ *     to speak for;
++ *   - the frame is @req_len rounded up to a block (@desc->unit_len), so the key
++ *     reaches past the request by less than a block, and only when the request
++ *     ends mid-block.
++ *
++ * What lies between the request's end and the frame's is the rest of the file's
++ * last block. The frame does not carry the file's bytes there, it carries zeros,
++ * so a backend stores such a request only when the request reaches the end of
++ * the file (@req_offset + @req_len >= the file's size, which the backend
++ * evaluates under the exclusion that serialises it against every other writer
++ * of the inode; see encoded_extent_write_tail_ok()). Past the end of the file
++ * the file's own bytes in that block are zeros - truncation zeroes them and
++ * every writer of a last block does - so the frame is the file's contents.
++ * Anything else - a mid-block start, a request that ends mid-block with data
++ * after it - is not stored encoded and the caller writes it through ordinary I/O.
++ *
++ * That the peer zero-filled the frame between the request's end and the block's
++ * cannot be verified (the frame is compressed); like the data itself it is the
++ * peer's word, and a peer that lied can only make bytes it could have written
++ * anyway appear past the end of a file it may write.
++ *
++ * @align is the block size, a power of two. The comparisons below never form
++ * round_up(@req_len, @align), which could overflow for a hostile length.
 + */
 +static inline bool
-+encoded_extent_range_valid(u64 req_offset, u64 req_len,
-+			   const struct encoded_extent_write_desc *desc)
++encoded_extent_write_shape_valid(u64 req_offset, u64 req_len, u64 align,
++				 const struct encoded_extent_write_desc *desc)
 +{
-+	return req_offset >= desc->unit_offset && req_len <= desc->unit_len &&
-+	       req_offset - desc->unit_offset <= desc->unit_len - req_len;
++	return align && !(align & (align - 1)) &&
++	       req_len &&
++	       !(req_offset & (align - 1)) &&
++	       req_offset == desc->unit_offset &&
++	       !(desc->unit_len & (align - 1)) &&
++	       req_len <= desc->unit_len &&
++	       desc->unit_len - req_len < align;
 +}
 +
 +/*
-+ * The geometry a write's two halves imply: where the dead run before the
-+ * request's first sector ends inside the frame, and where the request's data
-+ * ends in it.
-+ *
-+ * A frame is a whole number of blocks and a key's lengths are in sectors, so a
-+ * request that begins or ends off those boundaries leaves a run that belongs to
-+ * nobody: everything from the frame's block boundary up to the request's first
-+ * sector is dead, and the file's live range starts at that sector. The key
-+ * ends at the request's last sector for the same reason at the other end.
-+ *
-+ * The caller must have checked the range is inside the frame
-+ * (encoded_extent_range_valid()). Either output may be NULL, for a backend that
-+ * derives an extent from the frame alone.
++ * The other half of the rule: whether a request that ends mid-block may be
++ * stored, given the file's size as the backend read it under its write
++ * exclusion. A request that ends on a block boundary has no tail to speak for
++ * and is always fine; one that does not must reach the end of the file.
 + */
-+static inline void
-+encoded_extent_unit_geometry(u64 req_offset, u64 req_len,
-+			     const struct encoded_extent_write_desc *desc,
-+			     u64 *unencoded_offset, u64 *valid_len)
++static inline bool
++encoded_extent_write_tail_ok(u64 req_offset, u64 req_len, u64 align, u64 i_size)
 +{
-+	u64 frame = req_offset - desc->unit_offset;
-+
-+	if (unencoded_offset)
-+		*unencoded_offset = frame &
-+			~(u64)(ENCODED_EXTENT_SECTOR_SIZE - 1);
-+	if (valid_len)
-+		*valid_len = frame + req_len;
++	return !((req_offset + req_len) & (align - 1)) ||
++	       req_offset + req_len >= i_size;
 +}
 +
 +/*
@@ -7135,12 +6900,11 @@ index 000000000..1b477faa4
 +	 * to ordinary writes; -EINVAL only for a malformed request.
 +	 *
 +	 * @req_offset and @req_len are the request range this frame is for, in
-+	 * file coordinates, and they are what the key is made from: the frame
-+	 * is a whole number of blocks and so reaches past the request at either
-+	 * end, and the request is the only part of the call that says which of
-+	 * those bytes are the file's. The geometry follows from the two
-+	 * together - see encoded_extent_unit_geometry() - so there is nothing
-+	 * for the caller and the backend to disagree about.
++	 * file coordinates, and the frame is that range rounded up to a block
++	 * starting at the same offset - see encoded_extent_write_shape_valid(),
++	 * which states the rule once. A backend refuses (-ENODATA) a call that does
++	 * not have that shape, and a request that ends mid-block before the end of
++	 * the file (encoded_extent_write_tail_ok()).
 +	 *
 +	 * @how is what the caller needs to survive, and *@committed is what the
 +	 * backend actually reached: @how when it honoured the request, a lower
@@ -7202,10 +6966,10 @@ index 000000000..1b477faa4
 +#endif /* _LINUX_ENCODED_EXTENT_H */
 diff --git a/include/linux/encoded_extent_ds.h b/include/linux/encoded_extent_ds.h
 new file mode 100644
-index 000000000..8be9aa843
+index 000000000..ad932247b
 --- /dev/null
 +++ b/include/linux/encoded_extent_ds.h
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,186 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_ENCODED_EXTENT_DS_H
 +#define _LINUX_ENCODED_EXTENT_DS_H
@@ -7260,12 +7024,16 @@ index 000000000..8be9aa843
 + *   write reply = status s32, committed u32, writeverf[8]
 + *
 + * @req_offset and @req_len are the request range the frame is for, in file
-+ * coordinates, and the write descriptor is the frame the peer compressed. The
-+ * two are separate on purpose: the frame is a whole number of blocks and so
-+ * reaches past the request at either end, and the request range is the only
-+ * thing on the call that says which of those bytes the peer actually sent. The
-+ * backend derives the geometry the key needs from the two together, so there is
-+ * one computation of it rather than two that have to agree.
++ * coordinates, and the write descriptor is the frame the peer compressed. They
++ * are separate because the frame is the request rounded up to a block, and the
++ * request's own length is what says where the file's bytes end inside it. The
++ * rule that ties them is stated once, in linux/encoded_extent.h
++ * (encoded_extent_write_shape_valid()): the frame starts where the request does,
++ * on a block, and is the request's length rounded up to a block, so the key the
++ * service stores is the frame and a whole number of blocks. The service refuses
++ * (-ENODATA) a call of any other shape, so a peer cannot make the filesystem
++ * hold a key that is not; the wire's layout did not change for this, only what
++ * the service accepts.
 + *
 + * A read descriptor is a different shape, not the same one with different
 + * numbers in it: its @unit_offset is the live range's start where a write's is

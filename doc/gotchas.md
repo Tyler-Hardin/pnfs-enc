@@ -333,7 +333,7 @@ position in this list, and `nix/tests/` refers to them by number.
     already-settled unit and close; no race window needed, because the
     sequence alone is the trigger.
 
-33. **A sub-sector write pads itself from the request's own pages, and those
+33. **[Superseded by 52: the padding no longer exists.] A sub-sector write pads itself from the request's own pages, and those
     pages are not always uptodate.** A write whose first or last sector is
     only partly covered by the request needs the rest of that sector filled
     from the file's own bytes, because the codec's frame is block-sized and
@@ -452,7 +452,7 @@ position in this list, and `nix/tests/` refers to them by number.
     Narrow - it only bites a link-local address on a non-default netns - but
     silent in both directions it can go wrong.
 
-38. **The move path (rebalance, copygc) stopped reclaiming a trimmed encoded
+38. **[The loosened gate this concerns is gone: 52.] The move path (rebalance, copygc) stopped reclaiming a trimmed encoded
     extent's dead space, because of a gate meant only for the data
     service.** `bch2_write_prep_encoded_data()`'s "write the whole extent as
     is" gate used to be `uncompressed_size == live_size` - the live range is
@@ -577,7 +577,7 @@ position in this list, and `nix/tests/` refers to them by number.
     update suddenly duplicates - is worth checking for whenever the kernel
     base moves within a series, not only across a major version.
 
-42. **An encoded write's key is not whole blocks, and writeback assumed every
+42. **[Superseded by 52: no such key is made now, and `bch2_folio_dirty_partial_blocks()` is deleted. The lesson - find the producer, not the consumers - is 52's.] An encoded write's key is not whole blocks, and writeback assumed every
     key is.** `bch2_write()` takes whole blocks only, and `__bch2_writepage()`
     builds its bios from maximal runs of sectors whose state is at least
     `SECTOR_dirty` - dirty, dirty-reserved and allocated - with no regard for
@@ -639,7 +639,7 @@ position in this list, and `nix/tests/` refers to them by number.
     `__bch2_truncate_folio()` relies on: it zeroes the tail of a partial block
     and depends on the allocated sectors being written to get that to disk.
 
-43. **A mover that reaches an encoded key panics in the decode path.** The
+43. **[Superseded by 52: no such key is made now; `as_is_only`/`unaligned` are deleted.] A mover that reaches an encoded key panics in the decode path.** The
     other consumer of "keys are whole blocks" is the move path (copygc,
     rebalance, evacuate, scrub: everything that writes with
     `BCH_WRITE_data_encoded` and not `BCH_WRITE_encoded_only`).
@@ -771,7 +771,7 @@ position in this list, and `nix/tests/` refers to them by number.
     asked for, not the ones in force).
 
 49. **At a 512-byte block size the stored tail of a file written through the data
-    service was wrong - open, not root-caused.** Found setting up `encoded-move`.
+    service was wrong - ROOT-CAUSED AND FIXED (see the end of this entry); the "no layout below page-size blocks" mitigation is still in place.** Found setting up `encoded-move`.
     `bcachefs format` takes the block size from the device, and the small
     emulated devices these checks use (256-512 MiB) got **512**, where the
     suites' 4 GiB devices and a deployment's get 4096 - so the first version of
@@ -794,6 +794,34 @@ position in this list, and `nix/tests/` refers to them by number.
     to reproduce: `bcachefs format --block_size=512`, write 1 MiB + 1000 bytes
     through a pNFS mount, compare the last 1000 bytes.
 
+    **Root cause (found while testing the block-granular change, gotcha 52).** Not the
+    server, not key granularity: the *client's* `bc_write_unit_alloc()`. The codec and
+    the transport address a unit's buffer by page, from offset 0 of its first page
+    (`bc_ds_buffer_pages()` documents that the buffer must be page aligned), and the
+    buffer for the last unit of a tail request was `kvzalloc(unit_len)` - at 512-byte
+    blocks a 1000-byte tail is a 1024-byte frame, a slab object, which is not page
+    aligned. The frame the client compressed was therefore built from the *rest of the
+    page that slab object sat in*: other kernel objects, kernel pointers (`88 f3 3f ff`
+    in the stored bytes), or zeros, depending on what the slab held - which is why it was
+    intermittent, random-looking, the same through every reader (what is stored is
+    wrong) and "not uniform" across shapes. The checksum covered the garbage, so
+    nothing noticed. Only units *smaller than a page* have the problem, so it never
+    showed at 4096 (every unit is at least a page). The shape tells: of the sizes
+    tried, exactly those whose last unit is built in the pad buffer and is under a page
+    failed (100, 513, 1000, 2000 bytes); 512, 1024, 1536 (encoded straight from the
+    request's pages) and everything of a page or more passed. A raw read of the device
+    at the key's pointer showed a zstd frame whose literals were kernel pointers.
+    Fix: the buffer is allocated in whole pages, and `bc_ds_buffer_pages()` refuses a
+    buffer that is not page aligned (WARN once, NULL, the range goes to the MDS) instead of
+    trusting every caller. Measured with the mitigation bypassed in a scratch build,
+    512-byte blocks, the repro of this entry plus the shapes above: **59 of 70 files wrong
+    before the fix, 0 of 91 after.** The mitigation is deliberately still in the tree -
+    removing it is a release decision (it is one `if` in
+    `bch2_encoded_extent_unit_max()` and the `encoded-limits` arm that checks it) - and
+    the "cause unexplained" claims elsewhere were wrong in the other direction: the old
+    front/back padding path had the same bug, so at 512 it was hit by every unaligned
+    request, not only tails.
+
 50. **The hand-kept patch file list failed a third time, and the test that caught
     it was written for something else.** `dev/mkpatch.sh` built the kernel patch
     from an explicit list of files "so that the patch's coverage is a decision
@@ -811,7 +839,7 @@ position in this list, and `nix/tests/` refers to them by number.
     applies and the tree is consistent, never that a given edit is in the patch;
     only a test that *exercises the edit* does.
 
-51. **A key that cannot be recompressed must not be asked to be, and a move of it is a
+51. **[The reconcile and as-is halves are superseded by 52 - every key is recompressible now. The userspace-agreement half stands in principle: the flake still builds the tools from the patched tree.] A key that cannot be recompressed must not be asked to be, and a move of it is a
     copy.** Gotcha 43 stopped the kernel panicking when a mover reached a key that is not
     whole blocks (every file written through the data service whose size is not a block
     multiple has one at its tail). Two further things were left, and a test of the
@@ -847,3 +875,85 @@ position in this list, and `nix/tests/` refers to them by number.
     left alone, the pending work drains and the failure counter stays flat, and the
     evacuation then completes.
 
+
+52. **The producer of the odd key, not its consumers, was the bug: every key the data
+    service makes is now a whole number of blocks.** Gotchas 42, 43 and 51 are one
+    root: `bch2_encoded_write_unit()` ended an extent key at the request's last
+    512-byte *sector* and began it at the request's first sector (`crc.offset` in
+    sectors), with the frame padded to a block. Upstream bcachefs only ever makes keys
+    that are whole blocks, so each consumer that relies on it was a separate bug, found
+    one at a time by a failing test: writeback's run builder (`bch2_folio_dirty_partial_blocks()`),
+    the mover's decode path (`BUG_ON` in `bch2_write_extent()`, then `as_is_only`), the
+    loosened as-is gate (and `init_append_extent()`'s `live_size ?:`), reconcile's hot loop
+    (`bch2_bkey_live_whole_blocks()`) and the evacuation hang (the `unaligned ||` codec
+    clause). A fourth, found while changing it: a client whose idea of the file's size
+    is stale wrote its sector padding over another writer's bytes - on the old code the
+    new `encoded-move` loses 1000 bytes of the other writer's data (zeros where they were)
+    and the service accepts it.
+
+    **The invariant, and where each side enforces it.** A unit is one key that *is* the
+    frame, and the frame is the request rounded up to a block:
+    `req_offset` on a block, `desc.unit_offset == req_offset`, `desc.unit_len == round_up(req_len, block)`,
+    so `crc.offset == 0` and `crc.live_size == crc.uncompressed_size`, both block multiples.
+    A request that ends inside a block makes a key that reaches to the block's end - up to
+    `block - 1` bytes past `i_size`, as upstream's own last block does - with zeros in it,
+    and is stored only if `req_end >= max(bi_size, i_size)`. The rule is stated once, in
+    `linux/encoded_extent.h` (`encoded_extent_write_shape_valid()`, `encoded_extent_write_tail_ok()`).
+
+    - Server, bcachefs: `bch2_encoded_write_unit()` (`fs/encoded_extent.c`) - the shape check
+      first, the tail check after the inode is read; the as-is gate in `bch2_write_prep_encoded_data()`
+      is upstream's `live_size == uncompressed_size` again and is the backstop (a payload of
+      any other shape is refused with `data_write_encoded_not_whole_extent`, never decoded:
+      `BCH_WRITE_encoded_only` is kept for exactly this). btrfs: `btrfs_encoded_extent_write()`.
+    - Client: `bc_write_pagelist()` declines a request that does not start on a block
+      (`write_declined_start`) or ends inside one short of its own `i_size`
+      (`write_declined_midfile`) to the MDS; `bc_write_step()` builds a unit from the request's
+      own bytes only and zero-fills the last block of a tail request in a zeroed buffer.
+      Units are cut at `unit_max` rounded down to a block.
+    - What NFS does to a request matters: with a cached, uptodate page NFS *extends* a write to
+      the whole page (`nfs_can_extend_write()`), and a partial write to a large folio reads it in
+      first, so the request that reaches the layout is often aligned even when the application's
+      write was not. Those are served from the client's own (uptodate) pages. The declines happen
+      for a writer that has just opened a file whose pages are not cached.
+
+    **The exclusion the tail check needs was not there.** The first version of this change read
+    `bi_size`/`i_size` "under `bch2_pagecache_block()`", as the old comment on the write point
+    claimed made two writes to one inode not overlap. It does not: the two-state lock is shared
+    among every "block" taker (encoded writes, direct writes, truncate, fallocate) and excludes
+    only the "add" side (the window between a buffered write's `write_begin` and `write_end`). So
+    the encoded write now takes `i_rwsem`: shared for a request that ends on a block boundary
+    (parallel with other units of the file; excludes buffered writes, truncate, fallocate, extending
+    direct writes), exclusive for one that ends inside a block (nothing else may extend the file or
+    overwrite the block between the check and the key). The order is `i_rwsem` then the pagecache lock,
+    as truncate and the buffered path take them; the durability sync is after both are dropped.
+
+    **Why the read side is safe.** A key may now end past `i_size`. The client clips to its `i_size`
+    (`io->end = min(request end, i_size)`; a whole-unit direct decode only when the request covers
+    the whole key), and the service's flush-before-read means a dirty folio is written back before
+    a key is described. What a later extension sees past the old end of the file is whatever the
+    block holds on disk: upstream's invariant is "bytes past EOF in the last block are zero on
+    disk" (truncate-down rewrites the partial block through writeback; truncate-up
+    `bch2_extend()` zeroes only the *cache* and relies on the disk). A key made by an encoded write
+    has zeros there because the client put them in the frame - so the invariant holds, but it rests
+    on the peer's word, which the service cannot check (`doc/security.md`). `encoded-move` truncates up
+    after a tail write, truncates down into a key and back up, and writes sparsely beyond a tail, and
+    reads the extension through the server (buffered and O_DIRECT) and the client.
+
+    **What was deleted, and why unreachable** (bcachefs-tools commit messages carry the same):
+    `bch2_folio_dirty_partial_blocks()` and its call (a block is never partly allocated);
+    `as_is_only`, `unaligned` and the loosened as-is condition and `init_append_extent()`'s `live`
+    (no key is partly a block; a payload that is not a whole key is refused); `bch2_bkey_live_whole_blocks()`
+    and its two uses in reconcile (every key can be recompressed - `encoded-move` asserts it,
+    with the failure counter flat, the work drained, and an evacuation that completes). Kept: the
+    `encoded_only` flag and its refusal, the never-inline-an-encoded-write hook (a frame is not the file's
+    bytes), the block-size < page-size "no layout" mitigation (gotcha 49: the wrong tail there was NOT the
+    key granularity - at 512-byte blocks a sector is a block - but a client bug, found while testing
+    this change and fixed; the mitigation stays until a release lifts it).
+
+    **Residual risks.** (1) A filesystem written by an earlier build of this fork can hold sector-granular
+    keys; with the compensations gone a mover or writeback reaching one hits upstream's `BUG_ON`s. There
+    is no deployment of the fork yet; if there ever is one, such files must be rewritten (copy them) before
+    the first mover runs. (2) The peer's zero-fill past the request's end is trusted. (3) A sub-block write
+    in the middle of a file that NFS does not extend costs the MDS's read-modify-write. (4) Writes to
+    different units of one file still run in parallel (shared `i_rwsem`); two writers of overlapping ranges
+    remain last-writer-wins per unit, as for any two unlocked writers.

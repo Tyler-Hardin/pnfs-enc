@@ -7,6 +7,27 @@ claims that matter. **[V]** = checked by the author of this document against the
 or a run; **[R]** = reported by a reviewer who read it, not independently re-checked;
 **[I]** = inference.
 
+## Status (2026-12-10)
+
+Decisions by the owner, and what has been done since the review below was written:
+
+- **Done: block-granular keys** (section 2.1) - the data service now makes only whole-block keys
+  and the compensating hooks in upstream files are deleted; the upstream delta dropped from 28
+  files to 22 (gotcha 52). It also found the cause of gotcha 49 (a client buffer smaller than a
+  page). An independent adversarial QA pass of it is recorded in `TODO.md`.
+- **Done: the shipped kernel is the tested kernel** (1.2) - one `mkKernel` in `nix/kernel.nix`;
+  the `kernel-identity` check fails if any suite's nodes boot another. The btrfs control suite
+  and the KMSAN check are the deliberate variants.
+- **Done: a check that evaluates the NixOS modules** (1.4) - `modules-eval`; the modules now use the
+  fork's userspace and module and do nothing until enabled. README snippets corrected.
+- **Done: cleanup** (1.8) - `doc/wip/`, the worktrees, the sibling branches and older backup refs
+  removed (archived as bundles under `~/.cache/pnfs-archive-2026-12-09/`).
+- **Declined: a LICENSE** (1.1; private project) and **softening `kernel.nix`'s 6.18 check** (1.3; the
+  throw is wanted - other kernels are unsupported).
+- **Still open from section 1:** drop `CLAUDE.md` from the shipped patch and split the promote
+  commits (1.5), the smaller hook reductions (1.6), re-measure the README throughput (1.7, the README
+  now says they are unmeasured here), and tag the release (1.9).
+
 ## Verdict
 
 1. **Release on v1.39.7 and 6.18.66. Do not move to upstream Rust yet** (section 4).
@@ -80,7 +101,14 @@ Ordered by value for effort. None needs a design decision.
 
 ## 2. Simplification and unification
 
-### 2.1 Block-granular keys (the big one) [R, I]
+### 2.1 Block-granular keys (the big one) [R, I] - DONE, see doc/gotchas.md 52
+
+The text below is the review's proposal as written; what was built differs in two ways the
+review did not see: the size check needs `i_rwsem` (the pagecache block lock is shared among
+writers, so it excludes none of the ones that matter), and NFS itself extends many partial
+writes to whole pages, so fewer writes fall back than "sub-block writes go to the MDS" suggests.
+The deletions and the client's front/back-pad removal are as described.
+
 
 Everything in gotchas 42, 43 and 49 has one root: the fork's encoded writes end an
 extent key at a *sector*, which upstream never does, so every consumer that assumes
